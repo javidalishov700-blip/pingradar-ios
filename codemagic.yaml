@@ -1,0 +1,51 @@
+workflows:
+  ios-check:
+    name: PingRadar - iOS unsigned check
+    instance_type: mac_mini_m2
+    environment:
+      node: "24"
+      xcode: latest
+    scripts:
+      - name: Install and sync
+        script: |
+          set -e
+          npm ci
+          npm run ios
+      - name: Compile for iOS without signing
+        script: |
+          xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+    artifacts:
+      - build/Logs/Build/*.xcactivitylog
+
+  ios-testflight:
+    name: PingRadar - TestFlight
+    instance_type: mac_mini_m2
+    integrations:
+      app_store_connect: Dosyivo
+    environment:
+      node: "24"
+      xcode: latest
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: app.pingradar.mobile
+    scripts:
+      - name: Install and sync
+        script: |
+          set -e
+          npm ci
+          npm run ios
+      - name: Apply signing profiles
+        script: xcode-project use-profiles
+      - name: Set build number
+        script: |
+          cd ios/App
+          agvtool new-version -all "$PROJECT_BUILD_NUMBER"
+      - name: Archive
+        script: xcode-project build-ipa --project ios/App/App.xcodeproj --scheme App
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: false

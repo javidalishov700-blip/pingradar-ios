@@ -1,0 +1,9 @@
+{
+  "appId": "app.pingradar.mobile",
+  "appName": "PingRadar",
+  "webDir": "dist",
+  "ios": {
+    "backgroundColor": "#0B0F14",
+    "contentInset": "never"
+  }
+}
