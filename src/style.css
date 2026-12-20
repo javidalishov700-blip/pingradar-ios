@@ -2076,4 +2076,47 @@ dialog.sheet::backdrop {
   gap: 6px;
 }
 
+.unknown-group-toggle {
+  width: 100%;
+  margin: 4px 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px dashed var(--line-strong);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--ink-2);
+  font-family: var(--font);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
 
+.unknown-group-toggle:active {
+  background: var(--surface-press);
+  color: var(--ink);
+}
+
+.identify-btn {
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+.identify-btn.found {
+  border-color: rgba(16, 217, 139, 0.34);
+  background: var(--emerald-dim);
+  color: var(--emerald);
+}
+
+.dev-name:has(.dev-name-txt) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dev-name-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}

@@ -8,21 +8,51 @@ const BLE_SERVICE_NAMES = {
   "180F": "Battery",
   "180D": "Heart Rate",
   "180A": "Device Info",
-  "1812": "HID Input",
+  "1812": "Keyboard / Mouse",
   "1802": "Find Me",
   "1803": "Link Loss",
   "1804": "TX Power",
-  "FE9F": "Fast Pair",
+  "1810": "Health Monitor",
+  "1816": "Cycling Sensor",
+  "1818": "Fitness Sensor",
+  "181C": "Smart Scale",
+  "181D": "Smart Scale",
+  "184D": "LE Audio",
+  "184E": "LE Audio",
+  "1853": "LE Audio",
+  "FE2C": "Fast Pair",
+  "FE9F": "Google Cast",
+  "FCF1": "Google Nearby",
+  "FDAA": "Google Find My",
   "FEED": "Tile",
+  "FEEC": "Tile",
+  "FE33": "Chipolo",
+  "FD65": "Chipolo",
+  "FD44": "Find My",
+  "FD5A": "SmartTag",
+  "FD59": "Samsung",
+  "FE95": "Xiaomi",
+  "FEE0": "Mi Band / Amazfit",
+  "FE0F": "Philips Hue",
+  "FFF6": "Matter",
+  "FD50": "Tuya Smart",
+  "FD3D": "SwitchBot",
+  "FCD2": "BTHome",
   "FD6F": "Beacon",
   "FEAA": "Eddystone",
-  "FD5A": "SmartTag",
+  "FE07": "Sonos",
+  "FEBE": "Bose",
+  "FDDF": "JBL",
+  "FE8F": "LG TV",
+  "FD2D": "Dyson",
+  "FE03": "Amazon",
 };
 
 export function decodeBleServices(uuids = []) {
   const names = [];
   for (const raw of uuids) {
-    const key = String(raw).toUpperCase().slice(0, 4);
+    const up = String(raw).toUpperCase();
+    const key = up.length === 4 ? up : (up.startsWith("0000") && up.length >= 8 ? up.slice(4, 8) : up.slice(0, 4));
     if (BLE_SERVICE_NAMES[key] && !names.includes(BLE_SERVICE_NAMES[key])) {
       names.push(BLE_SERVICE_NAMES[key]);
     }
@@ -85,14 +115,15 @@ function createWebPreviewSensors() {
   let lastRawAnom = 0;
 
   const mockBle = [
-    { id: "BLE-AIRPODS-01", name: "AirPods Pro", brand: "Apple", hint: "audio", modelHint: "AirPods / Beats", companyHex: "0x004C", rssi: -47, txPower: -58, connectable: true, services: ["180F", "180A"], packets: 12 },
-    { id: "BLE-WATCH-02", name: "Apple Watch S10", brand: "Apple", hint: "watch", modelHint: "Apple Device", companyHex: "0x004C", rssi: -61, connectable: true, services: ["180D", "180F"], packets: 9 },
-    { id: "BLE-TILE-03", name: "Keys Tracker", brand: "Tile", hint: "tracker", modelHint: "Tile Tracker", companyHex: "0x02D5", rssi: -68, connectable: false, services: ["FEED"], packets: 14 },
-    { id: "BLE-SONY-04", name: "WH-1000XM5", brand: "Sony", hint: "audio", modelHint: "Sony Audio", companyHex: "0x012D", rssi: -75, connectable: true, services: ["180F"], packets: 6 },
-    { id: "BLE-AIRTAG-05", name: "", brand: "Apple", hint: "tracker", modelHint: "Find My / AirTag", companyHex: "0x004C", rssi: -58, connectable: false, services: [], packets: 19 },
-    { id: "BLE-GARMIN-06", name: "Forerunner 265", brand: "Garmin", hint: "watch", modelHint: "Garmin Watch", companyHex: "0x0087", rssi: -83, connectable: true, services: ["180D"], packets: 4 },
-    { id: "BLE-MAC-07", name: "MacBook Pro", brand: "Apple", hint: "device", modelHint: "Apple Device", companyHex: "0x004C", rssi: -54, connectable: true, services: [], packets: 11 },
-    { id: "BLE-ANON-08", name: "", brand: "", hint: "device", modelHint: "", companyHex: "0x0059", rssi: -88, connectable: false, services: [], packets: 3 },
+    { id: "BLE-AIRPODS-01", name: "AirPods Pro", brand: "Apple", hint: "audio", modelHint: "AirPods Pro 2", modelRank: 4, companyHex: "0x004C", rssi: -47, txPower: -58, connectable: true, connected: true, services: ["180F", "180A"], packets: 12 },
+    { id: "BLE-WATCH-02", name: "", brand: "Apple", hint: "watch", modelHint: "Apple Watch", modelRank: 4, companyHex: "0x004C", rssi: -61, connectable: true, services: ["180D", "180F"], packets: 9 },
+    { id: "BLE-TILE-03", name: "Keys Tracker", brand: "Tile", hint: "tracker", modelHint: "Tile Tracker", modelRank: 4, companyHex: "0x02D5", rssi: -68, connectable: false, services: ["FEED"], packets: 14 },
+    { id: "BLE-SONY-04", name: "WH-1000XM5", brand: "Sony", hint: "audio", modelHint: "Sony Audio", modelRank: 3, companyHex: "0x012D", rssi: -75, connectable: true, services: ["180F"], packets: 6 },
+    { id: "BLE-AIRTAG-05", name: "", brand: "Apple", hint: "tracker", modelHint: "AirTag / Find My", modelRank: 4, companyHex: "0x004C", rssi: -58, connectable: false, services: [], packets: 19 },
+    { id: "BLE-WIN-06", name: "", brand: "Microsoft", hint: "computer", modelHint: "Windows Laptop", modelRank: 3, companyHex: "0x0006", rssi: -64, connectable: true, services: [], packets: 8 },
+    { id: "BLE-LG-07", name: "", brand: "LG", hint: "media", modelHint: "LG Smart TV", modelRank: 3, companyHex: "0x00C4", rssi: -71, connectable: true, services: ["FE8F"], packets: 11 },
+    { id: "BLE-ANON-4F2A", name: "", brand: "", hint: "", modelHint: "", modelRank: 0, companyHex: "", rssi: -88, connectable: true, services: [], packets: 3 },
+    { id: "BLE-ANON-9C11", name: "", brand: "", hint: "", modelHint: "", modelRank: 0, companyHex: "", rssi: -92, connectable: false, services: [], packets: 2 },
   ];
 
   const mockWifi = [
@@ -146,6 +177,19 @@ function createWebPreviewSensors() {
       bleTimer = null;
       emit("bleState", { state: "poweredOn", scanning: false });
       return { scanning: false };
+    },
+    async identifyBleDevice({ id }) {
+      await new Promise((r) => setTimeout(r, 650));
+      const hit = mockBle.find((d) => d.id === id);
+      if (hit && hit.connectable) {
+        hit.name = hit.name || "Smart Lamp Mini";
+        hit.brand = hit.brand || "Philips";
+        hit.hint = hit.hint || "smart";
+        hit.modelRank = Math.max(hit.modelRank || 0, 4);
+        emit("bleBatch", { devices: [{ ...hit, seenAt: Date.now() }] });
+        return { found: true, name: hit.name, manufacturer: hit.brand, model: "" };
+      }
+      return { found: false, name: "", manufacturer: "", model: "" };
     },
     async startWifiScan() {
       clearInterval(wifiTimer);

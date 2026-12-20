@@ -116,6 +116,7 @@ const state = {
   bleMap: new Map(),
   bleFilter: "all",
   bleQuery: "",
+  showUnknownBle: false,
   wifiScanning: false,
   wifiScanDone: false,
   wifiOn: true,
@@ -241,23 +242,41 @@ function ensureProFeature(contextTitle, onGranted) {
 // Helpers
 function inferBleCategory(d) {
   const lower = `${d.name || ""} ${d.brand || ""} ${d.modelHint || ""}`.toLowerCase();
-  if (d.hint === "audio" || /airpods|buds|beats|headphone|wh-|wf-|bose|jbl|sony|earbud|speaker|sennheiser|jabra|soundcore/.test(lower)) {
+  if (d.hint === "audio" || /airpods|buds|beats|headphone|wh-|wf-|bose|jbl|sony|earbud|speaker|sennheiser|jabra|soundcore|sonos|marshall|homepod|le audio/.test(lower)) {
     return "audio";
   }
-  if (d.hint === "tracker" || /airtag|find my|tile|smarttag|chipolo|tracker/.test(lower)) {
+  if (d.hint === "tracker" || /airtag|find my|tile|smarttag|chipolo|pebblebee|tracker/.test(lower)) {
     return "tracker";
   }
-  if (d.hint === "watch" || /watch|band|garmin|fitbit|ring|oura|whoop/.test(lower)) {
+  if (d.hint === "watch" || /watch|band|garmin|fitbit|ring|oura|whoop|polar|suunto|amazfit|heart rate/.test(lower)) {
     return "watch";
+  }
+  if (d.hint === "camera" || /gopro|dji|insta360|canon|nikon|fujifilm|camera|cam\b/.test(lower)) {
+    return "camera";
+  }
+  if (d.hint === "media" || /apple tv|airplay|smart tv|webos|bravia|roku|chromecast|cast|xbox|nintendo|steam deck|echo|fire tv/.test(lower)) {
+    return "media";
+  }
+  if (d.hint === "computer" || /windows|macbook|imac|linux|surface|laptop|keyboard|mouse|logitech|razer|corsair|dell|intel pc|wacom/.test(lower)) {
+    return "computer";
+  }
+  if (d.hint === "smart" || /hue|tuya|matter|homekit|switchbot|shelly|aqara|govee|nanoleaf|dyson|tapo|nuki|bthome|espressif|nordic|oral-b|scale|sensor|beacon/.test(lower)) {
+    return "smart";
   }
   return "device";
 }
 
 function bleIcon(cat) {
-  if (cat === "audio") return Headphones;
-  if (cat === "watch") return Watch;
-  if (cat === "tracker") return Tag;
-  return Smartphone;
+  switch (cat) {
+    case "audio": return Headphones;
+    case "watch": return Watch;
+    case "tracker": return Tag;
+    case "camera": return Camera;
+    case "media": return Tv;
+    case "computer": return Laptop;
+    case "smart": return Home;
+    default: return Smartphone;
+  }
 }
 
 function wifiIcon(cat) {
@@ -295,16 +314,25 @@ function categoryLabel(cat) {
   return t(map[cat] || "catDevice");
 }
 
+function shortDeviceCode(id) {
+  const clean = String(id || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  return clean.slice(-4) || "0000";
+}
+
 function displayBleName(d) {
   if (savedDevices[d.id]?.label) return savedDevices[d.id].label;
   if (d.name) return d.name;
   if (d.modelHint) return d.modelHint;
+  const svcs = decodeBleServices(d.services);
+  if (svcs.length) return d.brand ? `${d.brand} · ${svcs[0]}` : svcs[0];
   if (d.brand) return `${d.brand} ${categoryLabel(inferBleCategory(d))}`;
-  return t("unnamedDevice");
+  const base = d.connectable ? t("unknownAccessory") : t("passiveSignal");
+  return `${base} #${shortDeviceCode(d.id)}`;
 }
 
 function isNamedBleDevice(d) {
-  return !!(savedDevices[d.id]?.label || d.name || d.modelHint || d.brand);
+  if (savedDevices[d.id]?.label || d.name || d.modelHint || d.brand) return true;
+  return decodeBleServices(d.services).length > 0;
 }
 
 function formatAge(seenAt) {
@@ -361,6 +389,7 @@ function getFilteredBleDevices(forceSort = false) {
         hint: meta.hint || "",
         companyHex: meta.companyHex || "",
         connectable: false,
+        connected: false,
         packets: 0,
         rssi: -99,
         smoothRssi: -99,
@@ -384,6 +413,9 @@ function getFilteredBleDevices(forceSort = false) {
   if (shouldResort) {
     const sorted = Array.from(byId.values()).sort((a, b) => {
       if (a.stale !== b.stale) return a.stale ? 1 : -1;
+      const aPrimary = isNamedBleDevice(a) || a.proximity >= 72;
+      const bPrimary = isNamedBleDevice(b) || b.proximity >= 72;
+      if (aPrimary !== bPrimary) return aPrimary ? -1 : 1;
       return b.proximity - a.proximity || displayBleName(a).localeCompare(displayBleName(b));
     });
     bleOrderIds = sorted.map((d) => d.id);
@@ -735,7 +767,12 @@ function patchBleRow(row, d) {
     icBox.append(iconEl(bleIcon(cat)));
   }
 
-  row.querySelector(".dev-name").textContent = displayBleName(d);
+  const nameEl = row.querySelector(".dev-name");
+  if (d.connected && !d.stale) {
+    nameEl.innerHTML = `<span class="dev-name-txt">${escapeHtml(displayBleName(d))}</span><span class="tag known">${escapeHtml(t("connectedTag"))}</span>`;
+  } else {
+    nameEl.textContent = displayBleName(d);
+  }
   row.querySelector(".dev-sub").innerHTML = `
     <span class="tag ${cat === "tracker" ? "camera" : ""}">${escapeHtml(d.brand || categoryLabel(cat))}</span>
     <span>${escapeHtml(zoneStr)}</span>
@@ -813,26 +850,80 @@ function updateBleListDom(forceSort = false) {
     listEl.innerHTML = "";
   }
 
-  const existingRows = new Map();
-  for (const child of Array.from(listEl.children)) {
-    if (child.dataset?.id) existingRows.set(child.dataset.id, child);
+  // In default All view (no search), fold distant unidentified signals so real devices stay front and center
+  let primary = devices;
+  let folded = [];
+  if (state.bleFilter === "all" && !state.bleQuery.trim()) {
+    const p = [];
+    const f = [];
+    for (const d of devices) {
+      if (isNamedBleDevice(d) || d.proximity >= 72 || !!savedDevices[d.id]) p.push(d);
+      else f.push(d);
+    }
+    if (p.length > 0 && f.length > 0) {
+      primary = p;
+      folded = f;
+    }
   }
 
-  const keepIds = new Set(devices.map((d) => d.id));
+  const visibleDevices = state.showUnknownBle ? [...primary, ...folded] : primary;
+
+  const existingRows = new Map();
+  let toggleEl = null;
+  for (const child of Array.from(listEl.children)) {
+    if (child.id === "ble-unknown-toggle") toggleEl = child;
+    else if (child.dataset?.id) existingRows.set(child.dataset.id, child);
+  }
+
+  const keepIds = new Set(visibleDevices.map((d) => d.id));
   for (const [id, el] of existingRows) {
     if (!keepIds.has(id)) el.remove();
   }
 
-  devices.forEach((d, idx) => {
+  const desiredNodes = [];
+  for (const d of primary) {
     let row = existingRows.get(d.id);
-    if (!row) {
-      row = buildBleRow(d);
-    } else {
-      patchBleRow(row, d);
+    if (!row) row = buildBleRow(d);
+    else patchBleRow(row, d);
+    desiredNodes.push(row);
+  }
+
+  if (folded.length > 0) {
+    if (!toggleEl) {
+      toggleEl = document.createElement("button");
+      toggleEl.id = "ble-unknown-toggle";
+      toggleEl.className = "unknown-group-toggle";
+      toggleEl.type = "button";
+      toggleEl.onclick = () => {
+        state.showUnknownBle = !state.showUnknownBle;
+        updateBleListDom(false);
+      };
     }
+    const label = state.showUnknownBle
+      ? t("unknownGroupHide", { n: folded.length })
+      : t("unknownGroupShow", { n: folded.length });
+    if (toggleEl.dataset.lbl !== label) {
+      toggleEl.dataset.lbl = label;
+      toggleEl.textContent = label;
+    }
+    desiredNodes.push(toggleEl);
+
+    if (state.showUnknownBle) {
+      for (const d of folded) {
+        let row = existingRows.get(d.id);
+        if (!row) row = buildBleRow(d);
+        else patchBleRow(row, d);
+        desiredNodes.push(row);
+      }
+    }
+  } else if (toggleEl) {
+    toggleEl.remove();
+  }
+
+  desiredNodes.forEach((node, idx) => {
     const atPos = listEl.children[idx];
-    if (atPos !== row) {
-      listEl.insertBefore(row, atPos || null);
+    if (atPos !== node) {
+      listEl.insertBefore(node, atPos || null);
     }
   });
 }
@@ -891,6 +982,7 @@ function openProximityTracker(deviceId) {
     packets: 0,
     services: [],
   };
+  const canIdentify = !!dev.connectable && !dev.name && !savedDevices[deviceId]?.label;
   const decodedServices = decodeBleServices(dev.services);
 
   const box = document.createElement("dialog");
@@ -921,6 +1013,7 @@ function openProximityTracker(deviceId) {
       <div class="stat-tile"><small>${t("signalDbm")}</small><strong id="trk-rssi">—</strong></div>
       <div class="stat-tile"><small>${t("peakSignal")}</small><strong id="trk-peak">—</strong></div>
     </div>
+    ${canIdentify ? `<button class="btn btn-secondary btn-full identify-btn" id="trk-identify" type="button"></button>` : ""}
     <details class="tech-accordion">
       <summary>${t("techDetails")}</summary>
       <div class="tech-accordion-body">
@@ -940,6 +1033,36 @@ function openProximityTracker(deviceId) {
       <button class="btn btn-secondary ${hapticsEnabled ? "active" : ""}" id="trk-haptic"></button>
     </div>
   `;
+
+  const idBtn = box.querySelector("#trk-identify");
+  if (idBtn) {
+    idBtn.append(iconEl(Search), document.createTextNode(t("identifyBtn")));
+    idBtn.onclick = async () => {
+      if (idBtn.disabled) return;
+      idBtn.disabled = true;
+      idBtn.textContent = t("identifyingBtn");
+      try {
+        const res = await sensors.identifyBleDevice?.({ id: deviceId });
+        const cur = state.bleMap.get(deviceId) || dev;
+        const foundName = res?.name || res?.model || res?.manufacturer || "";
+        if (res?.found && foundName) {
+          box.querySelector("#trk-title").textContent = displayBleName({
+            ...cur,
+            name: res.name || cur.name || foundName,
+            brand: res.manufacturer || cur.brand || "",
+            modelHint: res.model || cur.modelHint || "",
+          });
+          idBtn.textContent = t("identifyFound", { name: foundName });
+          idBtn.classList.add("found");
+          updateBleListDom(true);
+        } else {
+          idBtn.textContent = t("identifyNotShared");
+        }
+      } catch {
+        idBtn.textContent = t("identifyNotShared");
+      }
+    };
+  }
 
   box.querySelector("#trk-rename-toggle").append(iconEl(Pencil));
   const renameBar = box.querySelector("#trk-rename-bar");
@@ -2239,15 +2362,26 @@ async function bindSensors() {
       const proximity = rssiToProximity(smoothRssi);
       const peakRssi = prev ? Math.max(prev.peakRssi, incoming.rssi) : incoming.rssi;
       const history = prev ? [...prev.history.slice(-29), proximity] : [proximity];
+      const inRank = Number(incoming.modelRank) || (incoming.modelHint ? 2 : 0);
+      const prevRank = Number(prev?.modelRank) || (prev?.modelHint ? 2 : 0);
+      const upgradeModel = inRank > prevRank || (!prev?.modelHint && !!incoming.modelHint);
+      const bestName =
+        incoming.name && (!prev?.name || incoming.name.length >= prev.name.length)
+          ? incoming.name
+          : prev?.name || "";
+      const mergedServices = Array.from(new Set([...(prev?.services || []), ...(incoming.services || [])]));
       const merged = {
         ...incoming,
-        name: incoming.name || prev?.name || "",
-        brand: incoming.brand || prev?.brand || "",
-        hint: incoming.hint || prev?.hint || "",
-        modelHint: incoming.modelHint || prev?.modelHint || "",
+        name: bestName,
+        brand: (upgradeModel && incoming.brand) ? incoming.brand : (prev?.brand || incoming.brand || ""),
+        hint: (upgradeModel && incoming.hint) ? incoming.hint : (prev?.hint || incoming.hint || ""),
+        modelHint: upgradeModel ? (incoming.modelHint || prev?.modelHint || "") : (prev?.modelHint || incoming.modelHint || ""),
+        modelRank: Math.max(inRank, prevRank),
         companyHex: incoming.companyHex || prev?.companyHex || "",
+        connectable: !!(incoming.connectable || prev?.connectable),
+        connected: !!(incoming.connected || prev?.connected),
         packets: incoming.packets || (prev ? (prev.packets || 0) + 1 : 1),
-        services: incoming.services?.length ? incoming.services : prev?.services || [],
+        services: mergedServices,
         smoothRssi,
         proximity,
         peakRssi,

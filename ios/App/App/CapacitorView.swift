@@ -497,13 +497,14 @@ private enum PosixLanProber {
 // MARK: - Native Hardware Sensors & Zero-Freeze Camera Plugin
 
 @objc(PingRadarSensorsPlugin)
-public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, NetServiceDelegate {
+public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegate, CBPeripheralDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, NetServiceDelegate {
     public let identifier = "PingRadarSensorsPlugin"
     public let jsName = "PingRadarSensors"
     public let pluginMethods: [CAPPluginMethod] = [
         "getBluetoothState",
         "startBluetoothScan",
         "stopBluetoothScan",
+        "identifyBleDevice",
         "startWifiScan",
         "stopWifiScan",
         "pingHost",
@@ -528,13 +529,44 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
     private var jsRouteListenerReady = false
 
     // Bluetooth
+    private struct BleFingerprint {
+        var brand: String = ""
+        var hint: String = ""
+        var modelHint: String = ""
+        var rank: Int = 0
+        var companyHex: String = ""
+    }
+    private struct BleDeviceCache {
+        var name: String = ""
+        var brand: String = ""
+        var hint: String = ""
+        var modelHint: String = ""
+        var rank: Int = 0
+        var companyHex: String = ""
+        var services: Set<String> = []
+        var connectable: Bool = false
+        var connected: Bool = false
+        var lastRssi: Int = -65
+    }
     private let bleQueue = DispatchQueue(label: "app.pingradar.ble", qos: .userInitiated)
     private var centralManager: CBCentralManager?
     private var wantsBleScan = false
     private var isBleScanning = false
     private var pendingBleUpdates: [String: [String: Any]] = [:]
     private var blePacketCounts: [String: Int] = [:]
+    private var bleDeviceCache: [String: BleDeviceCache] = [:]
+    private var discoveredPeripherals: [String: CBPeripheral] = [:]
     private var bleFlushTimer: DispatchSourceTimer?
+    private var bleConnectedPollTimer: DispatchSourceTimer?
+
+    // User-triggered safe GATT identification (strictly on-demand, 3.5s timeout)
+    private var gattProbePeripheral: CBPeripheral?
+    private var gattProbeCall: CAPPluginCall?
+    private var gattProbeTimeout: DispatchWorkItem?
+    private var gattProbeName: String = ""
+    private var gattProbeManufacturer: String = ""
+    private var gattProbeModel: String = ""
+    private var gattPendingReads: Int = 0
 
     // Local Network: Bonjour (+ NetService IP resolution) + 3-Wave ICMP + NetBIOS 137 + POSIX TCP + Reverse DNS + HTTP Banner
     private struct LanHostRecord {
@@ -702,6 +734,13 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         }
     }
 
+    private static let connectedLookupUUIDs: [CBUUID] = [
+        "1800", "180A", "180F", "180D", "1812", "1802", "184E", "1853",
+        "FE2C", "FE95", "FEE0", "FD5A", "FEED",
+        "7905F431-B5CE-4E99-A40F-4B1E122D00D0",
+        "D0611E78-BBB4-4591-A5F8-487910AE4366"
+    ].map { CBUUID(string: $0) }
+
     private func beginBleScan(_ mgr: CBCentralManager) {
         if !isBleScanning {
             isBleScanning = true
@@ -710,6 +749,8 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                 options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
             )
             startBleFlushTimer()
+            startConnectedPollTimer(mgr)
+            pollConnectedPeripherals(mgr)
             notifyListeners("bleState", data: ["state": "poweredOn", "scanning": true])
         }
     }
@@ -722,8 +763,13 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         }
         bleFlushTimer?.cancel()
         bleFlushTimer = nil
+        bleConnectedPollTimer?.cancel()
+        bleConnectedPollTimer = nil
+        cancelGattProbe(resolveResult: false)
         pendingBleUpdates.removeAll()
         blePacketCounts.removeAll()
+        bleDeviceCache.removeAll()
+        discoveredPeripherals.removeAll()
     }
 
     private func startBleFlushTimer() {
@@ -740,6 +786,59 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         bleFlushTimer = timer
     }
 
+    private func startConnectedPollTimer(_ mgr: CBCentralManager) {
+        bleConnectedPollTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: bleQueue)
+        timer.schedule(deadline: .now() + 4.5, repeating: 5.0)
+        timer.setEventHandler { [weak self, weak mgr] in
+            guard let self, let mgr, self.isBleScanning else { return }
+            self.pollConnectedPeripherals(mgr)
+        }
+        timer.resume()
+        bleConnectedPollTimer = timer
+    }
+
+    private func pollConnectedPeripherals(_ mgr: CBCentralManager) {
+        let connected = mgr.retrieveConnectedPeripherals(withServices: Self.connectedLookupUUIDs)
+        var seen = Set<String>()
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        for p in connected {
+            let id = p.identifier.uuidString
+            guard !seen.contains(id) else { continue }
+            seen.insert(id)
+            let clean = sanitizeBleName(p.name)
+            guard !clean.isEmpty else { continue }
+            discoveredPeripherals[id] = p
+            var cache = bleDeviceCache[id] ?? BleDeviceCache()
+            cache.name = clean
+            cache.connected = true
+            cache.connectable = true
+            if cache.brand.isEmpty || cache.hint.isEmpty {
+                let inferred = inferFromName(clean)
+                if cache.brand.isEmpty && !inferred.brand.isEmpty { cache.brand = inferred.brand }
+                if cache.hint.isEmpty && !inferred.hint.isEmpty { cache.hint = inferred.hint }
+            }
+            bleDeviceCache[id] = cache
+            if pendingBleUpdates[id] == nil {
+                pendingBleUpdates[id] = [
+                    "id": id,
+                    "name": cache.name,
+                    "rssi": -46,
+                    "connectable": true,
+                    "connected": true,
+                    "brand": cache.brand,
+                    "hint": cache.hint,
+                    "modelHint": cache.modelHint,
+                    "modelRank": cache.rank,
+                    "companyHex": cache.companyHex,
+                    "packets": max(1, blePacketCounts[id] ?? 1),
+                    "services": Array(cache.services),
+                    "seenAt": nowMs
+                ]
+            }
+        }
+    }
+
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let stateStr = bleStateString(central.state)
         if central.state == .poweredOn && wantsBleScan {
@@ -749,9 +848,50 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                 isBleScanning = false
                 bleFlushTimer?.cancel()
                 bleFlushTimer = nil
+                bleConnectedPollTimer?.cancel()
+                bleConnectedPollTimer = nil
             }
             notifyListeners("bleState", data: ["state": stateStr, "scanning": false])
         }
+    }
+
+    private func sanitizeBleName(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let cleaned = raw
+            .replacingOccurrences(of: "\0", with: "")
+            .components(separatedBy: .controlCharacters).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "(null)" || cleaned.lowercased() == "unknown" {
+            return ""
+        }
+        return cleaned
+    }
+
+    private func inferFromName(_ name: String) -> (brand: String, hint: String) {
+        let lower = name.lowercased()
+        if lower.contains("airpods") || lower.contains("beats") { return ("Apple", "audio") }
+        if lower.contains("apple watch") { return ("Apple", "watch") }
+        if lower.contains("iphone") || lower.contains("ipad") || lower.contains("macbook") || lower.contains("imac") || lower.contains("mac ") { return ("Apple", "device") }
+        if lower.contains("apple tv") || lower.contains("homepod") { return ("Apple", "media") }
+        if lower.contains("airtag") { return ("Apple", "tracker") }
+        if lower.contains("galaxy buds") { return ("Samsung", "audio") }
+        if lower.contains("galaxy watch") { return ("Samsung", "watch") }
+        if lower.contains("smarttag") { return ("Samsung", "tracker") }
+        if lower.contains("samsung") || lower.contains("galaxy") { return ("Samsung", "device") }
+        if lower.contains("jbl") || lower.contains("bose") || lower.contains("sony") || lower.contains("wh-") || lower.contains("wf-") || lower.contains("soundcore") || lower.contains("sennheiser") || lower.contains("jabra") || lower.contains("marshall") {
+            return ("", "audio")
+        }
+        if lower.contains("garmin") || lower.contains("fitbit") || lower.contains("mi band") || lower.contains("amazfit") || lower.contains("watch") || lower.contains("whoop") {
+            return ("", "watch")
+        }
+        if lower.contains("tile") || lower.contains("chipolo") { return ("", "tracker") }
+        if lower.contains("tv") || lower.contains("webos") || lower.contains("bravia") || lower.contains("roku") || lower.contains("chromecast") {
+            return ("", "media")
+        }
+        if lower.contains("keyboard") || lower.contains("mouse") || lower.contains("trackpad") || lower.contains("mx ") || lower.contains("logi") {
+            return ("", "computer")
+        }
+        return ("", "")
     }
 
     public func centralManager(
@@ -764,78 +904,633 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         guard rssiVal < 0, rssiVal >= -115 else { return }
 
         let id = peripheral.identifier.uuidString
-        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let periphName = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = (advName?.isEmpty == false ? advName : (periphName?.isEmpty == false ? periphName : nil)) ?? ""
+        discoveredPeripherals[id] = peripheral
+
+        let advName = sanitizeBleName(advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+        let periphName = sanitizeBleName(peripheral.name)
+        let pktName = !advName.isEmpty ? advName : periphName
         let connectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? false
         let txPower = (advertisementData[CBAdvertisementDataTxPowerLevelKey] as? NSNumber)?.intValue
-        let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.map { $0.uuidString } ?? []
+
+        // Collect ALL Service UUID sources: primary, overflow, solicited, and serviceData keys
+        var svcSet = Set<String>()
+        if let list = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] {
+            for u in list { svcSet.insert(u.uuidString.uppercased()) }
+        }
+        if let list = advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] {
+            for u in list { svcSet.insert(u.uuidString.uppercased()) }
+        }
+        if let list = advertisementData[CBAdvertisementDataSolicitedServiceUUIDsKey] as? [CBUUID] {
+            for u in list { svcSet.insert(u.uuidString.uppercased()) }
+        }
+        let serviceData = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data]
+        if let serviceData {
+            for u in serviceData.keys { svcSet.insert(u.uuidString.uppercased()) }
+        }
+
         let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
-        let mfg = parseManufacturer(mfgData)
+        let mfgFp = parseManufacturer(mfgData)
+        let svcFp = parseServices(svcSet, serviceData: serviceData)
+
+        // Pick best fingerprint from this packet (highest specificity rank wins)
+        var best = mfgFp
+        if svcFp.rank > best.rank {
+            best = BleFingerprint(
+                brand: !svcFp.brand.isEmpty ? svcFp.brand : mfgFp.brand,
+                hint: !svcFp.hint.isEmpty ? svcFp.hint : mfgFp.hint,
+                modelHint: !svcFp.modelHint.isEmpty ? svcFp.modelHint : mfgFp.modelHint,
+                rank: svcFp.rank,
+                companyHex: !mfgFp.companyHex.isEmpty ? mfgFp.companyHex : svcFp.companyHex
+            )
+        } else {
+            if best.brand.isEmpty && !svcFp.brand.isEmpty { best.brand = svcFp.brand }
+            if best.hint.isEmpty && !svcFp.hint.isEmpty { best.hint = svcFp.hint }
+            if best.modelHint.isEmpty && !svcFp.modelHint.isEmpty { best.modelHint = svcFp.modelHint }
+        }
+
+        // Cumulative per-peripheral cache prevents SCAN_RSP / ADV_IND clobbering
+        var cache = bleDeviceCache[id] ?? BleDeviceCache()
+        if !pktName.isEmpty && (cache.name.isEmpty || pktName.count >= cache.name.count) {
+            cache.name = pktName
+        }
+        if !best.companyHex.isEmpty { cache.companyHex = best.companyHex }
+        cache.services.formUnion(svcSet)
+        if connectable { cache.connectable = true }
+
+        // Only upgrade modelHint / hint / brand when rank improves or fills empty fields
+        if best.rank > cache.rank {
+            cache.rank = best.rank
+            if !best.brand.isEmpty { cache.brand = best.brand }
+            if !best.hint.isEmpty { cache.hint = best.hint }
+            if !best.modelHint.isEmpty { cache.modelHint = best.modelHint }
+        } else {
+            if cache.brand.isEmpty && !best.brand.isEmpty { cache.brand = best.brand }
+            if cache.hint.isEmpty && !best.hint.isEmpty { cache.hint = best.hint }
+            if cache.modelHint.isEmpty && !best.modelHint.isEmpty { cache.modelHint = best.modelHint }
+        }
+
+        // Also enrich brand/hint from local name when available
+        if !cache.name.isEmpty && (cache.brand.isEmpty || cache.hint.isEmpty || cache.hint == "device") {
+            let inferred = inferFromName(cache.name)
+            if cache.brand.isEmpty && !inferred.brand.isEmpty { cache.brand = inferred.brand }
+            if (cache.hint.isEmpty || cache.hint == "device") && !inferred.hint.isEmpty { cache.hint = inferred.hint }
+        }
+
+        cache.lastRssi = rssiVal
+        bleDeviceCache[id] = cache
         blePacketCounts[id, default: 0] += 1
 
         var payload: [String: Any] = [
             "id": id,
-            "name": name,
+            "name": cache.name,
             "rssi": rssiVal,
-            "connectable": connectable,
-            "brand": mfg.brand,
-            "hint": mfg.hint,
-            "modelHint": mfg.modelHint,
-            "companyHex": mfg.companyHex,
+            "connectable": cache.connectable,
+            "connected": cache.connected,
+            "brand": cache.brand,
+            "hint": cache.hint,
+            "modelHint": cache.modelHint,
+            "modelRank": cache.rank,
+            "companyHex": cache.companyHex,
             "packets": blePacketCounts[id] ?? 1,
-            "services": services,
+            "services": Array(cache.services),
             "seenAt": Int(Date().timeIntervalSince1970 * 1000)
         ]
         if let txPower { payload["txPower"] = txPower }
         pendingBleUpdates[id] = payload
     }
 
-    private func parseManufacturer(_ data: Data?) -> (brand: String, hint: String, modelHint: String, companyHex: String) {
-        guard let data, data.count >= 2 else { return ("", "", "", "") }
-        let companyId = UInt16(data[0]) | (UInt16(data[1]) << 8)
-        let hex = String(format: "0x%04X", companyId)
-        switch companyId {
-        case 0x004C:
-            if data.count >= 3 {
-                switch data[2] {
-                case 0x07: return ("Apple", "audio", "AirPods / Beats", hex)
-                case 0x12: return ("Apple", "tracker", "Find My / AirTag", hex)
-                case 0x09, 0x0A: return ("Apple", "media", "AirPlay", hex)
-                case 0x06: return ("Apple", "smart", "HomeKit", hex)
-                case 0x0C, 0x0F, 0x10: return ("Apple", "device", "Apple Device", hex)
-                default: return ("Apple", "device", "", hex)
+    // MARK: - On-Demand User-Triggered Safe GATT Identification
+
+    @objc func identifyBleDevice(_ call: CAPPluginCall) {
+        guard let id = call.getString("id"), !id.isEmpty else {
+            call.resolve(["found": false])
+            return
+        }
+        bleQueue.async { [weak self] in
+            guard let self, let mgr = self.centralManager, mgr.state == .poweredOn else {
+                call.resolve(["found": false])
+                return
+            }
+            self.cancelGattProbe(resolveResult: true)
+
+            var target = self.discoveredPeripherals[id]
+            if target == nil, let uuid = UUID(uuidString: id) {
+                target = mgr.retrievePeripherals(withIdentifiers: [uuid]).first
+            }
+            guard let peripheral = target else {
+                call.resolve(["found": false])
+                return
+            }
+
+            self.gattProbePeripheral = peripheral
+            self.gattProbeCall = call
+            self.gattProbeName = self.sanitizeBleName(peripheral.name)
+            self.gattProbeManufacturer = ""
+            self.gattProbeModel = ""
+            self.gattPendingReads = 0
+            peripheral.delegate = self
+
+            let timeout = DispatchWorkItem { [weak self] in
+                self?.finishGattProbe()
+            }
+            self.gattProbeTimeout = timeout
+            self.bleQueue.asyncAfter(deadline: .now() + 3.5, execute: timeout)
+            mgr.connect(peripheral, options: nil)
+        }
+    }
+
+    private func cancelGattProbe(resolveResult: Bool) {
+        gattProbeTimeout?.cancel()
+        gattProbeTimeout = nil
+        if let p = gattProbePeripheral {
+            p.delegate = nil
+            centralManager?.cancelPeripheralConnection(p)
+        }
+        if resolveResult, let call = gattProbeCall {
+            call.resolve(["found": false])
+        }
+        gattProbePeripheral = nil
+        gattProbeCall = nil
+        gattPendingReads = 0
+    }
+
+    private func finishGattProbe() {
+        gattProbeTimeout?.cancel()
+        gattProbeTimeout = nil
+        guard let call = gattProbeCall else { return }
+        let peripheral = gattProbePeripheral
+        gattProbeCall = nil
+        gattProbePeripheral = nil
+        gattPendingReads = 0
+
+        if let p = peripheral {
+            if gattProbeName.isEmpty {
+                gattProbeName = sanitizeBleName(p.name)
+            }
+            p.delegate = nil
+            centralManager?.cancelPeripheralConnection(p)
+
+            let id = p.identifier.uuidString
+            var cache = bleDeviceCache[id] ?? BleDeviceCache()
+            let bestName: String
+            if !gattProbeName.isEmpty {
+                bestName = gattProbeName
+            } else if !gattProbeManufacturer.isEmpty && !gattProbeModel.isEmpty {
+                bestName = gattProbeModel.lowercased().contains(gattProbeManufacturer.lowercased())
+                    ? gattProbeModel
+                    : "\(gattProbeManufacturer) \(gattProbeModel)"
+            } else if !gattProbeModel.isEmpty {
+                bestName = gattProbeModel
+            } else {
+                bestName = ""
+            }
+
+            if !bestName.isEmpty {
+                cache.name = bestName
+                let inferred = inferFromName(bestName)
+                if cache.brand.isEmpty && !inferred.brand.isEmpty { cache.brand = inferred.brand }
+                if (cache.hint.isEmpty || cache.hint == "device") && !inferred.hint.isEmpty { cache.hint = inferred.hint }
+            }
+            if !gattProbeManufacturer.isEmpty && cache.brand.isEmpty {
+                cache.brand = gattProbeManufacturer
+            }
+            if !gattProbeModel.isEmpty && cache.modelHint.isEmpty {
+                cache.modelHint = gattProbeModel
+                cache.rank = max(cache.rank, 4)
+            }
+            bleDeviceCache[id] = cache
+
+            let found = !bestName.isEmpty || !gattProbeManufacturer.isEmpty || !gattProbeModel.isEmpty
+            if found {
+                let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+                notifyListeners("bleBatch", data: [
+                    "devices": [[
+                        "id": id,
+                        "name": cache.name,
+                        "rssi": cache.lastRssi,
+                        "connectable": true,
+                        "connected": cache.connected,
+                        "brand": cache.brand,
+                        "hint": cache.hint,
+                        "modelHint": cache.modelHint,
+                        "modelRank": cache.rank,
+                        "companyHex": cache.companyHex,
+                        "packets": max(1, blePacketCounts[id] ?? 1),
+                        "services": Array(cache.services),
+                        "seenAt": nowMs
+                    ]]
+                ])
+            }
+            call.resolve([
+                "found": found,
+                "name": bestName,
+                "manufacturer": gattProbeManufacturer,
+                "model": gattProbeModel
+            ])
+        } else {
+            call.resolve(["found": false])
+        }
+    }
+
+    public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard peripheral.identifier == gattProbePeripheral?.identifier else { return }
+        let pName = sanitizeBleName(peripheral.name)
+        if !pName.isEmpty { gattProbeName = pName }
+        peripheral.discoverServices([CBUUID(string: "180A"), CBUUID(string: "1800")])
+    }
+
+    public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral.identifier == gattProbePeripheral?.identifier else { return }
+        finishGattProbe()
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard peripheral.identifier == gattProbePeripheral?.identifier else { return }
+        let services = peripheral.services ?? []
+        var discoveredAny = false
+        for svc in services {
+            let uuid = svc.uuid.uuidString.uppercased()
+            if uuid == "180A" {
+                discoveredAny = true
+                peripheral.discoverCharacteristics([CBUUID(string: "2A29"), CBUUID(string: "2A24")], for: svc)
+            } else if uuid == "1800" {
+                discoveredAny = true
+                peripheral.discoverCharacteristics([CBUUID(string: "2A00")], for: svc)
+            }
+        }
+        if !discoveredAny { finishGattProbe() }
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard peripheral.identifier == gattProbePeripheral?.identifier else { return }
+        let wanted = Set(["2A00", "2A29", "2A24"])
+        let chars = (service.characteristics ?? []).filter {
+            wanted.contains($0.uuid.uuidString.uppercased()) && $0.properties.contains(.read)
+        }
+        if chars.isEmpty {
+            if gattPendingReads <= 0 { finishGattProbe() }
+            return
+        }
+        for ch in chars {
+            gattPendingReads += 1
+            peripheral.readValue(for: ch)
+        }
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral.identifier == gattProbePeripheral?.identifier else { return }
+        gattPendingReads = max(0, gattPendingReads - 1)
+        if error == nil, let data = characteristic.value, !data.isEmpty {
+            let str = sanitizeBleName(String(data: data, encoding: .utf8))
+            if !str.isEmpty {
+                switch characteristic.uuid.uuidString.uppercased() {
+                case "2A00": gattProbeName = str
+                case "2A29": gattProbeManufacturer = str
+                case "2A24": gattProbeModel = str
+                default: break
                 }
             }
-            return ("Apple", "device", "", hex)
-        case 0x0075: return ("Samsung", "device", "", hex)
-        case 0x0006: return ("Microsoft", "computer", "", hex)
-        case 0x00E0: return ("Google", "device", "", hex)
-        case 0x0087: return ("Garmin", "watch", "Garmin Watch", hex)
-        case 0x0157, 0x038F: return ("Xiaomi", "watch", "", hex)
-        case 0x027D: return ("Huawei", "device", "", hex)
-        case 0x009E: return ("Bose", "audio", "Bose Audio", hex)
-        case 0x012D: return ("Sony", "audio", "Sony Audio", hex)
-        case 0x0057: return ("JBL / Harman", "audio", "JBL Audio", hex)
-        case 0x0494: return ("Sennheiser", "audio", "", hex)
-        case 0x0067: return ("Jabra", "audio", "", hex)
-        case 0x05A7: return ("Sonos", "speaker", "Sonos Speaker", hex)
-        case 0x0171: return ("Amazon", "speaker", "", hex)
-        case 0x02D5, 0xFEED: return ("Tile", "tracker", "Tile Tracker", hex)
-        case 0x0822: return ("Chipolo", "tracker", "Chipolo Tracker", hex)
-        case 0x0059: return ("Nordic", "tracker", "", hex)
-        case 0x000F: return ("Broadcom", "device", "", hex)
-        case 0x0310: return ("Fitbit", "watch", "Fitbit", hex)
-        case 0x0781: return ("Oura", "watch", "Oura Ring", hex)
-        case 0x02E5: return ("Espressif IoT", "smart", "Smart Module", hex)
-        case 0x00DA: return ("Logitech", "device", "Logitech", hex)
-        case 0x0969: return ("SwitchBot", "smart", "", hex)
-        case 0x02F2: return ("GoPro", "camera", "GoPro", hex)
-        case 0x08AA: return ("DJI", "camera", "DJI", hex)
-        case 0x074F: return ("Anker / Soundcore", "audio", "Soundcore", hex)
-        case 0x00D2: return ("Dialog / Smart", "device", "", hex)
-        default: return ("", "", "", hex)
         }
+        if gattPendingReads == 0 {
+            finishGattProbe()
+        }
+    }
+
+    // MARK: - Passive BLE Manufacturer & Service Fingerprinting
+
+    private func decodeAppleAudioModel(_ modelId: UInt16) -> String {
+        switch modelId {
+        case 0x0220: return "AirPods"
+        case 0x0F20: return "AirPods (2nd Gen)"
+        case 0x1320: return "AirPods (3rd Gen)"
+        case 0x1920: return "AirPods 4"
+        case 0x1B20: return "AirPods 4 (ANC)"
+        case 0x0E20: return "AirPods Pro"
+        case 0x1420: return "AirPods Pro 2"
+        case 0x2420: return "AirPods Pro 2 (USB-C)"
+        case 0x2720: return "AirPods Pro 3"
+        case 0x0A20: return "AirPods Max"
+        case 0x1F20: return "AirPods Max (USB-C)"
+        case 0x0320: return "Powerbeats³"
+        case 0x0520: return "BeatsX"
+        case 0x0620: return "Beats Solo³"
+        case 0x0920: return "Beats Studio³"
+        case 0x0B20: return "Powerbeats Pro"
+        case 0x0C20: return "Beats Solo Pro"
+        case 0x1020: return "Beats Flex"
+        case 0x1120: return "Beats Studio Buds"
+        case 0x1220: return "Beats Fit Pro"
+        case 0x1620: return "Beats Studio Buds+"
+        case 0x1720: return "Beats Studio Pro"
+        case 0x1D20: return "Powerbeats Pro 2"
+        case 0x2520: return "Beats Solo 4"
+        case 0x2620: return "Beats Solo Buds"
+        default: return "AirPods / Beats"
+        }
+    }
+
+    private func parseAppleContinuity(_ data: Data, hex: String) -> BleFingerprint {
+        var best = BleFingerprint(brand: "Apple", hint: "device", modelHint: "Apple Device", rank: 2, companyHex: hex)
+        var idx = 2
+        while idx + 1 < data.count {
+            let tlvType = data[idx]
+            let tlvLen = Int(data[idx + 1])
+            let payloadStart = idx + 2
+            let payloadEnd = min(data.count, payloadStart + tlvLen)
+            let pLen = max(0, payloadEnd - payloadStart)
+            var cand: BleFingerprint?
+
+            switch tlvType {
+            case 0x07:
+                // Apple Proximity Pairing (AirPods / Beats / AirTag setup)
+                if pLen >= 3 {
+                    let sub = data[payloadStart]
+                    let modelId = (UInt16(data[payloadStart + 1]) << 8) | UInt16(data[payloadStart + 2])
+                    if sub == 0x05 && modelId == 0x0055 {
+                        cand = BleFingerprint(brand: "Apple", hint: "tracker", modelHint: "AirTag", rank: 4, companyHex: hex)
+                    } else {
+                        let name = decodeAppleAudioModel(modelId)
+                        cand = BleFingerprint(brand: "Apple", hint: "audio", modelHint: name, rank: name == "AirPods / Beats" ? 3 : 4, companyHex: hex)
+                    }
+                } else {
+                    cand = BleFingerprint(brand: "Apple", hint: "audio", modelHint: "AirPods / Beats", rank: 3, companyHex: hex)
+                }
+            case 0x12:
+                // Apple Find My / Offline Finding:
+                // Length 0x19 (25 bytes) = separated tracker/AirTag beacon; length 0x02 = near-owner status
+                if tlvLen >= 0x19 {
+                    cand = BleFingerprint(brand: "Apple", hint: "tracker", modelHint: "AirTag / Find My", rank: 4, companyHex: hex)
+                } else if pLen >= 1 && (data[payloadStart] & 0x30) == 0x10 {
+                    cand = BleFingerprint(brand: "Apple", hint: "tracker", modelHint: "AirTag", rank: 4, companyHex: hex)
+                } else {
+                    cand = BleFingerprint(brand: "Apple", hint: "device", modelHint: "Apple Find My", rank: 2, companyHex: hex)
+                }
+            case 0x0B:
+                cand = BleFingerprint(brand: "Apple", hint: "watch", modelHint: "Apple Watch", rank: 4, companyHex: hex)
+            case 0x09:
+                cand = BleFingerprint(brand: "Apple", hint: "media", modelHint: "Apple TV / AirPlay", rank: 3, companyHex: hex)
+            case 0x0A:
+                cand = BleFingerprint(brand: "Apple", hint: "media", modelHint: "Apple AirPlay", rank: 3, companyHex: hex)
+            case 0x06:
+                cand = BleFingerprint(brand: "Apple", hint: "smart", modelHint: "Apple HomeKit", rank: 3, companyHex: hex)
+            case 0x05:
+                cand = BleFingerprint(brand: "Apple", hint: "device", modelHint: "Apple AirDrop", rank: 3, companyHex: hex)
+            case 0x0C:
+                cand = BleFingerprint(brand: "Apple", hint: "device", modelHint: "iPhone / Mac", rank: 3, companyHex: hex)
+            case 0x0D:
+                cand = BleFingerprint(brand: "Apple", hint: "device", modelHint: "iPhone Hotspot", rank: 3, companyHex: hex)
+            case 0x0E:
+                cand = BleFingerprint(brand: "Apple", hint: "computer", modelHint: "Mac / iPad", rank: 3, companyHex: hex)
+            case 0x0F:
+                var label = "iPhone / iPad"
+                var hint = "device"
+                if pLen >= 2 {
+                    switch data[payloadStart + 1] {
+                    case 0x01, 0x06, 0x13: label = "Apple TV"; hint = "media"
+                    case 0x05: label = "Apple Watch"; hint = "watch"
+                    case 0x0B, 0x20: label = "HomePod"; hint = "audio"
+                    default: break
+                    }
+                }
+                cand = BleFingerprint(brand: "Apple", hint: hint, modelHint: label, rank: 3, companyHex: hex)
+            case 0x10:
+                cand = BleFingerprint(brand: "Apple", hint: "device", modelHint: "iPhone / iPad / Mac", rank: 2, companyHex: hex)
+            case 0x02:
+                cand = BleFingerprint(brand: "Apple", hint: "smart", modelHint: "iBeacon", rank: 3, companyHex: hex)
+            default:
+                break
+            }
+
+            if let cand, cand.rank > best.rank {
+                best = cand
+            }
+            if tlvLen == 0 { break }
+            idx = payloadStart + tlvLen
+        }
+        return best
+    }
+
+    private func parseManufacturer(_ data: Data?) -> BleFingerprint {
+        guard let data, data.count >= 2 else { return BleFingerprint() }
+        let companyId = UInt16(data[0]) | (UInt16(data[1]) << 8)
+        let hex = String(format: "0x%04X", companyId)
+
+        switch companyId {
+        case 0x004C:
+            return parseAppleContinuity(data, hex: hex)
+
+        case 0x0006:
+            // Microsoft CDP (Connected Devices Platform) & Swift Pair
+            if data.count >= 4 && data[2] == 0x01 {
+                switch data[3] & 0x3F {
+                case 0x01: return BleFingerprint(brand: "Microsoft", hint: "media", modelHint: "Xbox", rank: 3, companyHex: hex)
+                case 0x06: return BleFingerprint(brand: "Apple", hint: "device", modelHint: "iPhone", rank: 3, companyHex: hex)
+                case 0x07: return BleFingerprint(brand: "Apple", hint: "device", modelHint: "iPad", rank: 3, companyHex: hex)
+                case 0x08: return BleFingerprint(brand: "Android", hint: "device", modelHint: "Android", rank: 3, companyHex: hex)
+                case 0x09: return BleFingerprint(brand: "Microsoft", hint: "computer", modelHint: "Windows PC", rank: 3, companyHex: hex)
+                case 0x0C: return BleFingerprint(brand: "Linux", hint: "computer", modelHint: "Linux PC", rank: 3, companyHex: hex)
+                case 0x0D: return BleFingerprint(brand: "Microsoft", hint: "smart", modelHint: "Windows IoT", rank: 3, companyHex: hex)
+                case 0x0E: return BleFingerprint(brand: "Microsoft", hint: "computer", modelHint: "Surface Hub", rank: 3, companyHex: hex)
+                case 0x0F: return BleFingerprint(brand: "Microsoft", hint: "computer", modelHint: "Windows Laptop", rank: 3, companyHex: hex)
+                case 0x10: return BleFingerprint(brand: "Microsoft", hint: "computer", modelHint: "Windows Tablet", rank: 3, companyHex: hex)
+                default: return BleFingerprint(brand: "Microsoft", hint: "computer", modelHint: "Windows PC", rank: 2, companyHex: hex)
+                }
+            }
+            if data.count >= 3 && data[2] == 0x03 {
+                return BleFingerprint(brand: "Microsoft", hint: "device", modelHint: "Swift Pair", rank: 2, companyHex: hex)
+            }
+            return BleFingerprint(brand: "Microsoft", hint: "computer", modelHint: "Windows PC", rank: 2, companyHex: hex)
+
+        case 0x0075:
+            // Samsung Electronics
+            if data.count >= 4 && data[2] == 0x42 && data[3] == 0x01 {
+                return BleFingerprint(brand: "Samsung", hint: "media", modelHint: "Samsung TV", rank: 3, companyHex: hex)
+            }
+            if data.count >= 5 && data[2] == 0x42 && data[3] == 0x04 {
+                switch data[4] {
+                case 0x01: return BleFingerprint(brand: "Samsung", hint: "audio", modelHint: "Galaxy Buds", rank: 3, companyHex: hex)
+                case 0x02: return BleFingerprint(brand: "Samsung", hint: "watch", modelHint: "Galaxy Watch", rank: 3, companyHex: hex)
+                default: return BleFingerprint(brand: "Samsung", hint: "device", modelHint: "Samsung Galaxy", rank: 2, companyHex: hex)
+                }
+            }
+            return BleFingerprint(brand: "Samsung", hint: "device", modelHint: "Samsung", rank: 2, companyHex: hex)
+
+        // Major Consumer Brands (Rank 2-3)
+        case 0x00E0: return BleFingerprint(brand: "Google", hint: "device", modelHint: "Google", rank: 2, companyHex: hex)
+        case 0x00C4: return BleFingerprint(brand: "LG", hint: "media", modelHint: "LG Smart TV", rank: 2, companyHex: hex)
+        case 0x012D: return BleFingerprint(brand: "Sony", hint: "audio", modelHint: "Sony Audio", rank: 3, companyHex: hex)
+        case 0x009E: return BleFingerprint(brand: "Bose", hint: "audio", modelHint: "Bose Audio", rank: 3, companyHex: hex)
+        case 0x0057: return BleFingerprint(brand: "JBL", hint: "audio", modelHint: "JBL Audio", rank: 3, companyHex: hex)
+        case 0x0494: return BleFingerprint(brand: "Sennheiser", hint: "audio", modelHint: "Sennheiser Audio", rank: 3, companyHex: hex)
+        case 0x0067: return BleFingerprint(brand: "Jabra", hint: "audio", modelHint: "Jabra Audio", rank: 3, companyHex: hex)
+        case 0x05A7: return BleFingerprint(brand: "Sonos", hint: "audio", modelHint: "Sonos", rank: 3, companyHex: hex)
+        case 0x054C: return BleFingerprint(brand: "Marshall", hint: "audio", modelHint: "Marshall Audio", rank: 3, companyHex: hex)
+        case 0x0103: return BleFingerprint(brand: "Bang & Olufsen", hint: "audio", modelHint: "B&O Audio", rank: 3, companyHex: hex)
+        case 0x022B: return BleFingerprint(brand: "Bowers & Wilkins", hint: "audio", modelHint: "B&W Audio", rank: 3, companyHex: hex)
+        case 0x0380: return BleFingerprint(brand: "Skullcandy", hint: "audio", modelHint: "Skullcandy", rank: 3, companyHex: hex)
+        case 0x0767: return BleFingerprint(brand: "Shokz", hint: "audio", modelHint: "Shokz", rank: 3, companyHex: hex)
+        case 0x0760: return BleFingerprint(brand: "Edifier", hint: "audio", modelHint: "Edifier", rank: 3, companyHex: hex)
+        case 0x074F: return BleFingerprint(brand: "Soundcore", hint: "audio", modelHint: "Anker Soundcore", rank: 3, companyHex: hex)
+        case 0x089A: return BleFingerprint(brand: "Anker / Eufy", hint: "smart", modelHint: "Anker / Eufy", rank: 2, companyHex: hex)
+        case 0x0171: return BleFingerprint(brand: "Amazon", hint: "media", modelHint: "Amazon Echo / Fire", rank: 2, companyHex: hex)
+        case 0x0087: return BleFingerprint(brand: "Garmin", hint: "watch", modelHint: "Garmin Watch", rank: 3, companyHex: hex)
+        case 0x0157: return BleFingerprint(brand: "Amazfit / Xiaomi", hint: "watch", modelHint: "Mi Band / Amazfit", rank: 3, companyHex: hex)
+        case 0x038F: return BleFingerprint(brand: "Xiaomi", hint: "smart", modelHint: "Xiaomi", rank: 2, companyHex: hex)
+        case 0x027D: return BleFingerprint(brand: "Huawei", hint: "device", modelHint: "Huawei", rank: 2, companyHex: hex)
+        case 0x0B28: return BleFingerprint(brand: "Honor", hint: "device", modelHint: "Honor", rank: 2, companyHex: hex)
+        case 0x079A, 0x021A: return BleFingerprint(brand: "OPPO / OnePlus", hint: "device", modelHint: "OPPO / OnePlus", rank: 2, companyHex: hex)
+        case 0x08A4: return BleFingerprint(brand: "Vivo", hint: "device", modelHint: "Vivo", rank: 2, companyHex: hex)
+        case 0x0A12: return BleFingerprint(brand: "Nothing", hint: "audio", modelHint: "Nothing", rank: 2, companyHex: hex)
+        case 0x0008, 0x0228: return BleFingerprint(brand: "Motorola / Lenovo", hint: "device", modelHint: "Lenovo / Motorola", rank: 2, companyHex: hex)
+        case 0x0310: return BleFingerprint(brand: "Fitbit", hint: "watch", modelHint: "Fitbit", rank: 3, companyHex: hex)
+        case 0x0781: return BleFingerprint(brand: "Oura", hint: "watch", modelHint: "Oura Ring", rank: 3, companyHex: hex)
+        case 0x07A0: return BleFingerprint(brand: "WHOOP", hint: "watch", modelHint: "WHOOP Band", rank: 3, companyHex: hex)
+        case 0x006B: return BleFingerprint(brand: "Polar", hint: "watch", modelHint: "Polar Watch", rank: 3, companyHex: hex)
+        case 0x009F: return BleFingerprint(brand: "Suunto", hint: "watch", modelHint: "Suunto Watch", rank: 3, companyHex: hex)
+        case 0x03FF: return BleFingerprint(brand: "Withings", hint: "watch", modelHint: "Withings", rank: 3, companyHex: hex)
+        case 0x02D5, 0x067C, 0xFEED: return BleFingerprint(brand: "Tile", hint: "tracker", modelHint: "Tile Tracker", rank: 4, companyHex: hex)
+        case 0x0822: return BleFingerprint(brand: "Chipolo", hint: "tracker", modelHint: "Chipolo Tracker", rank: 4, companyHex: hex)
+        case 0x069A: return BleFingerprint(brand: "Pebblebee", hint: "tracker", modelHint: "Pebblebee Tracker", rank: 4, companyHex: hex)
+        case 0x00DA: return BleFingerprint(brand: "Logitech", hint: "computer", modelHint: "Logitech", rank: 3, companyHex: hex)
+        case 0x02C5: return BleFingerprint(brand: "Razer", hint: "computer", modelHint: "Razer", rank: 3, companyHex: hex)
+        case 0x032B: return BleFingerprint(brand: "Corsair", hint: "computer", modelHint: "Corsair", rank: 3, companyHex: hex)
+        case 0x0111: return BleFingerprint(brand: "SteelSeries", hint: "audio", modelHint: "SteelSeries", rank: 3, companyHex: hex)
+        case 0x0174: return BleFingerprint(brand: "Wacom", hint: "computer", modelHint: "Wacom", rank: 3, companyHex: hex)
+        case 0x0078: return BleFingerprint(brand: "Dell", hint: "computer", modelHint: "Dell PC", rank: 2, companyHex: hex)
+        case 0x0065: return BleFingerprint(brand: "HP", hint: "computer", modelHint: "HP", rank: 2, companyHex: hex)
+        case 0x0002: return BleFingerprint(brand: "Intel", hint: "computer", modelHint: "Intel PC", rank: 2, companyHex: hex)
+        case 0x021D: return BleFingerprint(brand: "ASUS", hint: "computer", modelHint: "ASUS", rank: 2, companyHex: hex)
+        case 0x0099: return BleFingerprint(brand: "Acer", hint: "computer", modelHint: "Acer", rank: 2, companyHex: hex)
+        case 0x01AB, 0x058E: return BleFingerprint(brand: "Meta", hint: "device", modelHint: "Meta / Quest", rank: 3, companyHex: hex)
+        case 0x0553: return BleFingerprint(brand: "Nintendo", hint: "media", modelHint: "Nintendo", rank: 3, companyHex: hex)
+        case 0x055D: return BleFingerprint(brand: "Valve", hint: "media", modelHint: "Steam Deck / Valve", rank: 3, companyHex: hex)
+        case 0x00DD, 0x01DA: return BleFingerprint(brand: "Philips", hint: "smart", modelHint: "Philips Hue", rank: 3, companyHex: hex)
+        case 0x03B5: return BleFingerprint(brand: "Dyson", hint: "smart", modelHint: "Dyson", rank: 3, companyHex: hex)
+        case 0x00DC: return BleFingerprint(brand: "Oral-B", hint: "smart", modelHint: "Oral-B", rank: 3, companyHex: hex)
+        case 0x02A6: return BleFingerprint(brand: "Bosch", hint: "smart", modelHint: "Bosch", rank: 2, companyHex: hex)
+        case 0x01A9: return BleFingerprint(brand: "IKEA", hint: "smart", modelHint: "IKEA Smart", rank: 2, companyHex: hex)
+        case 0x003A: return BleFingerprint(brand: "Panasonic", hint: "media", modelHint: "Panasonic", rank: 2, companyHex: hex)
+        case 0x0012: return BleFingerprint(brand: "Toshiba", hint: "media", modelHint: "Toshiba", rank: 2, companyHex: hex)
+        case 0x013E: return BleFingerprint(brand: "Canon", hint: "camera", modelHint: "Canon", rank: 3, companyHex: hex)
+        case 0x0399: return BleFingerprint(brand: "Nikon", hint: "camera", modelHint: "Nikon", rank: 3, companyHex: hex)
+        case 0x04D8: return BleFingerprint(brand: "Fujifilm", hint: "camera", modelHint: "Fujifilm", rank: 3, companyHex: hex)
+        case 0x02F2: return BleFingerprint(brand: "GoPro", hint: "camera", modelHint: "GoPro", rank: 3, companyHex: hex)
+        case 0x08AA: return BleFingerprint(brand: "DJI", hint: "camera", modelHint: "DJI", rank: 3, companyHex: hex)
+        case 0x0804: return BleFingerprint(brand: "Insta360", hint: "camera", modelHint: "Insta360", rank: 3, companyHex: hex)
+        case 0x0969: return BleFingerprint(brand: "SwitchBot", hint: "smart", modelHint: "SwitchBot", rank: 3, companyHex: hex)
+        case 0x07D0: return BleFingerprint(brand: "Tuya", hint: "smart", modelHint: "Tuya Smart", rank: 3, companyHex: hex)
+        case 0x0BA9: return BleFingerprint(brand: "Shelly", hint: "smart", modelHint: "Shelly Smart", rank: 3, companyHex: hex)
+        case 0x072F: return BleFingerprint(brand: "Aqara", hint: "smart", modelHint: "Aqara Smart", rank: 3, companyHex: hex)
+        case 0x0A1C: return BleFingerprint(brand: "Govee", hint: "smart", modelHint: "Govee LED", rank: 3, companyHex: hex)
+        case 0x0451: return BleFingerprint(brand: "Nanoleaf", hint: "smart", modelHint: "Nanoleaf", rank: 3, companyHex: hex)
+        case 0x082D: return BleFingerprint(brand: "TP-Link", hint: "smart", modelHint: "TP-Link Tapo", rank: 3, companyHex: hex)
+        case 0x059F: return BleFingerprint(brand: "Nuki", hint: "smart", modelHint: "Nuki Smart Lock", rank: 3, companyHex: hex)
+        case 0x005C: return BleFingerprint(brand: "Belkin", hint: "smart", modelHint: "Belkin", rank: 2, companyHex: hex)
+        case 0x0242: return BleFingerprint(brand: "Tesla", hint: "device", modelHint: "Tesla", rank: 3, companyHex: hex)
+        case 0x0098: return BleFingerprint(brand: "BMW", hint: "device", modelHint: "BMW", rank: 3, companyHex: hex)
+        case 0x019A: return BleFingerprint(brand: "Mercedes-Benz", hint: "device", modelHint: "Mercedes-Benz", rank: 3, companyHex: hex)
+        case 0x023F: return BleFingerprint(brand: "Volkswagen", hint: "device", modelHint: "Volkswagen", rank: 3, companyHex: hex)
+        case 0x0144: return BleFingerprint(brand: "Ford", hint: "device", modelHint: "Ford", rank: 3, companyHex: hex)
+        case 0x04D5: return BleFingerprint(brand: "Segway", hint: "device", modelHint: "Segway / Ninebot", rank: 3, companyHex: hex)
+
+        // BLE Chipsets (Rank 1 — yields to any Service UUID or LocalName)
+        case 0x0059: return BleFingerprint(brand: "Nordic", hint: "smart", modelHint: "Nordic", rank: 1, companyHex: hex)
+        case 0x02E5: return BleFingerprint(brand: "Espressif", hint: "smart", modelHint: "Espressif IoT", rank: 1, companyHex: hex)
+        case 0x005D: return BleFingerprint(brand: "Realtek", hint: "device", modelHint: "Realtek", rank: 1, companyHex: hex)
+        case 0x001D, 0x000A, 0x00D7: return BleFingerprint(brand: "Qualcomm", hint: "audio", modelHint: "Qualcomm", rank: 1, companyHex: hex)
+        case 0x000F: return BleFingerprint(brand: "Broadcom", hint: "device", modelHint: "Broadcom", rank: 1, companyHex: hex)
+        case 0x000D: return BleFingerprint(brand: "Texas Instruments", hint: "smart", modelHint: "TI Sensor", rank: 1, companyHex: hex)
+        case 0x0046: return BleFingerprint(brand: "MediaTek", hint: "device", modelHint: "MediaTek", rank: 1, companyHex: hex)
+        case 0x02FF: return BleFingerprint(brand: "Silicon Labs", hint: "smart", modelHint: "Silicon Labs", rank: 1, companyHex: hex)
+        case 0x0009, 0x0131: return BleFingerprint(brand: "Infineon", hint: "smart", modelHint: "Infineon", rank: 1, companyHex: hex)
+        case 0x00D2: return BleFingerprint(brand: "Renesas / Dialog", hint: "smart", modelHint: "Dialog Smart", rank: 1, companyHex: hex)
+        case 0x0211: return BleFingerprint(brand: "Telink", hint: "smart", modelHint: "Telink Smart", rank: 1, companyHex: hex)
+        case 0x0030: return BleFingerprint(brand: "STMicro", hint: "smart", modelHint: "STMicro Sensor", rank: 1, companyHex: hex)
+        case 0x0025: return BleFingerprint(brand: "NXP", hint: "smart", modelHint: "NXP", rank: 1, companyHex: hex)
+        case 0x04F7: return BleFingerprint(brand: "Goodix", hint: "watch", modelHint: "Goodix", rank: 1, companyHex: hex)
+        case 0x0094: return BleFingerprint(brand: "Airoha", hint: "audio", modelHint: "Airoha Audio", rank: 1, companyHex: hex)
+        case 0x02B0: return BleFingerprint(brand: "Bestechnic", hint: "audio", modelHint: "BES Audio", rank: 1, companyHex: hex)
+        case 0x05F0: return BleFingerprint(brand: "Beken", hint: "smart", modelHint: "Beken Smart", rank: 1, companyHex: hex)
+
+        default:
+            return BleFingerprint(brand: "", hint: "", modelHint: "", rank: 0, companyHex: hex)
+        }
+    }
+
+    private func parseServices(_ uuids: Set<String>, serviceData: [CBUUID: Data]?) -> BleFingerprint {
+        var best = BleFingerprint()
+        func consider(_ brand: String, _ hint: String, _ model: String, _ rank: Int) {
+            if rank > best.rank {
+                best = BleFingerprint(brand: brand, hint: hint, modelHint: model, rank: rank, companyHex: "")
+            }
+        }
+
+        for raw in uuids {
+            let u = raw.uppercased()
+            // 128-bit well-known prefixes first
+            if u.hasPrefix("7DFC9000") { consider("Apple", "tracker", "AirTag / Find My", 4); continue }
+            if u.hasPrefix("7905F431") || u.hasPrefix("D0611E78") { consider("Apple", "device", "Apple Device", 2); continue }
+            if u.hasPrefix("ADABFB00") { consider("Fitbit", "watch", "Fitbit", 3); continue }
+            if u.hasPrefix("6E400001") { consider("Nordic", "smart", "Nordic Smart", 2); continue }
+
+            // Normalize 16-bit UUID (either "FE2C" or "0000FE2C-0000-1000-8000-00805F9B34FB")
+            let short: String
+            if u.count == 4 {
+                short = u
+            } else if u.hasPrefix("0000") && u.count >= 8 {
+                let start = u.index(u.startIndex, offsetBy: 4)
+                let end = u.index(u.startIndex, offsetBy: 8)
+                short = String(u[start..<end])
+            } else {
+                continue
+            }
+
+            switch short {
+            case "FD5A": consider("Samsung", "tracker", "Samsung SmartTag", 4)
+            case "FEED", "FEEC": consider("Tile", "tracker", "Tile Tracker", 4)
+            case "FE33", "FD65": consider("Chipolo", "tracker", "Chipolo Tracker", 4)
+            case "FD44": consider("Apple", "tracker", "Find My Accessory", 4)
+            case "FDAA": consider("Google", "tracker", "Google Find My", 4)
+            case "FE2C": consider("Google", "audio", "Google Fast Pair", 3)
+            case "FE9F": consider("Google", "media", "Google Cast", 3)
+            case "FCF1": consider("Google", "device", "Google Nearby", 3)
+            case "FE95": consider("Xiaomi", "smart", "Xiaomi Smart", 3)
+            case "FEE0", "FEE1": consider("Xiaomi / Amazfit", "watch", "Mi Band / Amazfit", 3)
+            case "FD59", "FE02": consider("Samsung", "device", "Samsung Galaxy", 3)
+            case "FE0F": consider("Philips", "smart", "Philips Hue", 3)
+            case "FFF6": consider("Matter", "smart", "Matter Smart", 3)
+            case "FD50", "A201", "1910": consider("Tuya", "smart", "Tuya Smart", 3)
+            case "FD3D": consider("SwitchBot", "smart", "SwitchBot", 3)
+            case "FE03", "FD8D", "FD6C": consider("Amazon", "media", "Amazon Echo / Fire", 3)
+            case "FE07": consider("Sonos", "audio", "Sonos", 3)
+            case "FEBE": consider("Bose", "audio", "Bose Audio", 3)
+            case "FDDF": consider("JBL", "audio", "JBL Audio", 3)
+            case "FDCE": consider("Anker", "audio", "Anker Soundcore", 3)
+            case "FEA0": consider("Roku", "media", "Roku TV", 3)
+            case "FD5F", "FEB8": consider("Meta", "device", "Meta / Ray-Ban", 3)
+            case "FDEE", "FE86", "FD49": consider("Huawei", "device", "Huawei", 3)
+            case "FE8F": consider("LG", "media", "LG Smart TV", 3)
+            case "FD2D": consider("Dyson", "smart", "Dyson", 3)
+            case "FCD2": consider("BTHome", "smart", "BTHome Sensor", 3)
+            case "FE58": consider("Garmin", "watch", "Garmin", 3)
+            case "FD62": consider("Fitbit", "watch", "Fitbit", 3)
+            case "FEE7": consider("Polar", "watch", "Polar", 3)
+            case "EC88": consider("Govee", "smart", "Govee LED", 3)
+            case "FEAA": consider("Google", "smart", "Eddystone Beacon", 2)
+            case "FD6F": consider("", "smart", "Proximity Beacon", 2)
+            case "180D": consider("", "watch", "Heart Rate Sensor", 3)
+            case "1812": consider("", "computer", "Keyboard / Mouse", 3)
+            case "184E", "184D", "1853", "184F": consider("", "audio", "LE Audio", 3)
+            case "181C", "181D": consider("", "smart", "Smart Scale", 3)
+            case "1810": consider("", "smart", "Health Monitor", 3)
+            case "1816", "1818": consider("", "watch", "Fitness Sensor", 3)
+            case "1802", "1803": consider("", "tracker", "Find Me Tag", 2)
+            case "FE59", "FFE0": consider("", "smart", "Smart Sensor", 2)
+            case "180F", "180A": consider("", "device", "", 1)
+            default: break
+            }
+        }
+        return best
     }
 
     // MARK: - Deep Local Network Scanner (ICMP Ping + Multi-Port TCP + Reverse DNS + HTTP Banner + Bonjour)
