@@ -4,6 +4,7 @@ import Capacitor
 import CoreBluetooth
 import CoreMotion
 import Network
+import Darwin
 import AVFoundation
 import StoreKit
 
@@ -34,7 +35,29 @@ final class PingRadarController: CAPBridgeViewController {
     }
 }
 
-// MARK: - Native Hardware Sensors Plugin (CoreBluetooth, NWBrowser, CoreMotion, Torch, Haptics)
+// MARK: - Thread-safe one-shot probe helper
+
+private final class ProbeCompletion {
+    private let lock = NSLock()
+    private var done = false
+    private let handler: (Bool, Bool) -> Void // (isAlive, isOpen)
+
+    init(_ handler: @escaping (Bool, Bool) -> Void) {
+        self.handler = handler
+    }
+
+    func finish(alive: Bool, open: Bool) {
+        lock.lock()
+        let shouldRun = !done
+        done = true
+        lock.unlock()
+        if shouldRun {
+            handler(alive, open)
+        }
+    }
+}
+
+// MARK: - Native Hardware Sensors Plugin (CoreBluetooth, LAN + Bonjour, CoreMotion, Torch, Haptics)
 
 @objc(PingRadarSensorsPlugin)
 public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentralManagerDelegate {
@@ -50,7 +73,8 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         "stopMagnetometer",
         "setTorch",
         "pulseHaptic",
-        "openSettings"
+        "openSettings",
+        "requestReview"
     ].map { CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise) }
 
     // Bluetooth
@@ -61,11 +85,13 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
     private var pendingBleUpdates: [String: [String: Any]] = [:]
     private var bleFlushTimer: DispatchSourceTimer?
 
-    // Local Network / Bonjour Wi-Fi Discovery
+    // Local Network: Bonjour + Active LAN Subnet Probe
     private let netQueue = DispatchQueue(label: "app.pingradar.net", qos: .userInitiated)
     private var browsers: [NWBrowser] = []
     private var pathMonitor: NWPathMonitor?
     private var discoveredWifi: [String: [String: Any]] = [:]
+    private var wifiScanGeneration: Int = 0
+    private var activeConnections: [NWConnection] = []
 
     // Magnetometer (EMF)
     private let motionManager = CMMotionManager()
@@ -165,7 +191,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
     private func startBleFlushTimer() {
         bleFlushTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-        timer.schedule(deadline: .now() + 0.18, repeating: 0.18)
+        timer.schedule(deadline: .now() + 0.16, repeating: 0.16)
         timer.setEventHandler { [weak self] in
             guard let self, !self.pendingBleUpdates.isEmpty else { return }
             let batch = Array(self.pendingBleUpdates.values)
@@ -205,7 +231,6 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         let name = (advName?.isEmpty == false ? advName : (periphName?.isEmpty == false ? periphName : nil)) ?? ""
         let connectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? false
         let txPower = (advertisementData[CBAdvertisementDataTxPowerLevelKey] as? NSNumber)?.intValue
-
         let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.map { $0.uuidString } ?? []
         let mfg = parseManufacturer(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)
 
@@ -216,6 +241,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
             "connectable": connectable,
             "brand": mfg.brand,
             "hint": mfg.hint,
+            "modelHint": mfg.modelHint,
             "services": services,
             "seenAt": Int(Date().timeIntervalSince1970 * 1000)
         ]
@@ -223,39 +249,52 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         pendingBleUpdates[id] = payload
     }
 
-    private func parseManufacturer(_ data: Data?) -> (brand: String, hint: String) {
-        guard let data, data.count >= 2 else { return ("", "") }
+    private func parseManufacturer(_ data: Data?) -> (brand: String, hint: String, modelHint: String) {
+        guard let data, data.count >= 2 else { return ("", "", "") }
         let companyId = UInt16(data[0]) | (UInt16(data[1]) << 8)
         switch companyId {
-        case 0x004C: // Apple Continuity payload types
+        case 0x004C: // Apple Continuity subtypes
             if data.count >= 3 {
                 switch data[2] {
-                case 0x07: return ("Apple", "audio")   // AirPods / Beats Proximity Pairing
-                case 0x12: return ("Apple", "tracker") // Find My / AirTag
-                case 0x09, 0x0A: return ("Apple", "media") // AirPlay
-                case 0x0F, 0x10: return ("Apple", "device") // Nearby Action / Info (iPhone, Watch, Mac)
-                default: return ("Apple", "device")
+                case 0x07: return ("Apple", "audio", "AirPods / Beats")
+                case 0x12: return ("Apple", "tracker", "Find My / AirTag")
+                case 0x09, 0x0A: return ("Apple", "media", "AirPlay")
+                case 0x06: return ("Apple", "smart", "HomeKit")
+                case 0x0C, 0x0F, 0x10: return ("Apple", "device", "Apple Device")
+                default: return ("Apple", "device", "")
                 }
             }
-            return ("Apple", "device")
-        case 0x0075: return ("Samsung", "device")
-        case 0x0006: return ("Microsoft", "computer")
-        case 0x00E0: return ("Google", "device")
-        case 0x0087: return ("Garmin", "watch")
-        case 0x0157, 0x038F: return ("Xiaomi", "watch")
-        case 0x009E: return ("Bose", "audio")
-        case 0x012D: return ("Sony", "audio")
-        case 0x0057: return ("JBL / Harman", "audio")
-        case 0x0171: return ("Amazon", "speaker")
-        case 0x02D5, 0xFEED: return ("Tile", "tracker")
-        case 0x0059: return ("Nordic", "tracker")
-        case 0x000F: return ("Broadcom", "device")
-        case 0x0310: return ("Fitbit", "watch")
-        default: return ("", "")
+            return ("Apple", "device", "")
+        case 0x0075: return ("Samsung", "device", "")
+        case 0x0006: return ("Microsoft", "computer", "")
+        case 0x00E0: return ("Google", "device", "")
+        case 0x0087: return ("Garmin", "watch", "Garmin Watch")
+        case 0x0157, 0x038F: return ("Xiaomi", "watch", "")
+        case 0x027D: return ("Huawei", "device", "")
+        case 0x009E: return ("Bose", "audio", "Bose Audio")
+        case 0x012D: return ("Sony", "audio", "Sony Audio")
+        case 0x0057: return ("JBL / Harman", "audio", "JBL Audio")
+        case 0x0494: return ("Sennheiser", "audio", "")
+        case 0x0067: return ("Jabra", "audio", "")
+        case 0x05A7: return ("Sonos", "speaker", "Sonos Speaker")
+        case 0x0171: return ("Amazon", "speaker", "")
+        case 0x02D5, 0xFEED: return ("Tile", "tracker", "Tile Tracker")
+        case 0x0822: return ("Chipolo", "tracker", "Chipolo Tracker")
+        case 0x0059: return ("Nordic", "tracker", "")
+        case 0x000F: return ("Broadcom", "device", "")
+        case 0x0310: return ("Fitbit", "watch", "Fitbit")
+        case 0x0781: return ("Oura", "watch", "Oura Ring")
+        case 0x02E5: return ("Espressif IoT", "smart", "Smart Module")
+        case 0x00DA: return ("Logitech", "device", "Logitech")
+        case 0x0969: return ("SwitchBot", "smart", "")
+        case 0x02F2: return ("GoPro", "camera", "GoPro")
+        case 0x08AA: return ("DJI", "camera", "DJI")
+        case 0x00D2: return ("Dialog / Smart", "device", "")
+        default: return ("", "", "")
         }
     }
 
-    // MARK: - Local Network / Wi-Fi Bonjour Scanner (Network.framework)
+    // MARK: - Local Network Scanner (Bonjour NWBrowser + Active LAN IP Probe)
 
     private static let bonjourTypes: [(type: String, category: String)] = [
         ("_airplay._tcp", "media"),
@@ -270,48 +309,258 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         ("_companion-link._tcp", "apple")
     ]
 
+    private func localWifiIPv4() -> (ip: String, prefix: String, hostOctet: Int)? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let iface = current.pointee
+            let flags = Int32(iface.ifa_flags)
+            let isUp = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp, !isLoopback,
+               let addr = iface.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: iface.ifa_name)
+                if name == "en0" {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: hostname)
+                        let parts = ip.split(separator: ".")
+                        if parts.count == 4, let last = Int(parts[3]) {
+                            return (ip, "\(parts[0]).\(parts[1]).\(parts[2])", last)
+                        }
+                    }
+                }
+            }
+            ptr = iface.ifa_next
+        }
+        return nil
+    }
+
     @objc func startWifiScan(_ call: CAPPluginCall) {
         netQueue.async { [weak self] in
             guard let self else { return }
             self.stopWifiInternal()
+            self.wifiScanGeneration += 1
+            let gen = self.wifiScanGeneration
 
+            let localInfo = self.localWifiIPv4()
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
                 let onWifi = path.status == .satisfied && path.usesInterfaceType(.wifi)
-                self?.notifyListeners("wifiStatus", data: ["onWifi": onWifi])
+                self?.notifyListeners("wifiStatus", data: [
+                    "onWifi": onWifi,
+                    "localIp": localInfo?.ip ?? "",
+                    "subnet": localInfo != nil ? "\(localInfo!.prefix).0/24" : ""
+                ])
             }
             monitor.start(queue: self.netQueue)
             self.pathMonitor = monitor
 
+            // 1. Start Bonjour discovery for rich device names & protocols
             for entry in Self.bonjourTypes {
                 let params = NWParameters()
                 params.includePeerToPeer = false
                 let browser = NWBrowser(for: .bonjour(type: entry.type, domain: "local."), using: params)
                 browser.browseResultsChangedHandler = { [weak self] results, _ in
-                    guard let self else { return }
+                    guard let self, self.wifiScanGeneration == gen else { return }
                     let nowMs = Int(Date().timeIntervalSince1970 * 1000)
                     for result in results {
                         if case .service(let name, let type, let domain, _) = result.endpoint {
-                            let key = "\(name)|\(type)"
+                            let key = "mdns|\(name)|\(type)"
                             self.discoveredWifi[key] = [
                                 "id": key,
                                 "name": name,
+                                "ip": "",
                                 "serviceType": type,
+                                "ports": [],
                                 "category": entry.category,
                                 "domain": domain,
+                                "source": "bonjour",
                                 "seenAt": nowMs
                             ]
                         }
                     }
-                    self.notifyListeners("wifiDevices", data: [
-                        "devices": Array(self.discoveredWifi.values)
-                    ])
+                    self.emitWifiDevices()
                 }
                 browser.start(queue: self.netQueue)
                 self.browsers.append(browser)
             }
-            call.resolve(["scanning": true])
+
+            // 2. Start active local /24 IP subnet sweep if on Wi-Fi
+            if let local = localInfo {
+                self.runSubnetSweep(prefix: local.prefix, myOctet: local.hostOctet, gen: gen)
+            } else {
+                self.notifyListeners("wifiProgress", data: ["progress": 100])
+            }
+
+            call.resolve([
+                "scanning": true,
+                "localIp": localInfo?.ip ?? "",
+                "subnet": localInfo != nil ? "\(localInfo!.prefix).0/24" : ""
+            ])
         }
+    }
+
+    private func runSubnetSweep(prefix: String, myOctet: Int, gen: Int) {
+        let hosts = (1...254).filter { $0 != myOctet }
+        let total = hosts.count
+        var nextIdx = 0
+        var completed = 0
+        let concurrency = 22
+
+        func step() {
+            guard self.wifiScanGeneration == gen else { return }
+            guard nextIdx < total else {
+                if completed >= total {
+                    self.notifyListeners("wifiProgress", data: ["progress": 100])
+                }
+                return
+            }
+            let octet = hosts[nextIdx]
+            nextIdx += 1
+            let ip = "\(prefix).\(octet)"
+
+            // Fast liveness + primary port probe (port 80 detects alive hosts via .ready OR ECONNREFUSED)
+            self.probeTcp(ip: ip, port: 80, timeoutSec: 0.22, gen: gen) { [weak self] alive80, open80 in
+                guard let self, self.wifiScanGeneration == gen else { return }
+                let finalizeHost = { (alive: Bool, openPorts: [UInt16]) in
+                    if alive || !openPorts.isEmpty {
+                        self.recordLanHost(ip: ip, octet: octet, openPorts: openPorts)
+                    }
+                    completed += 1
+                    if completed % 8 == 0 || completed == total {
+                        let pct = min(100, Int((Double(completed) / Double(total)) * 100.0))
+                        self.notifyListeners("wifiProgress", data: ["progress": pct])
+                    }
+                    step()
+                }
+
+                if alive80 || open80 {
+                    // Host is alive! Fingerprint key service ports quickly
+                    let sigPorts: [UInt16] = [554, 62078, 443, 8080, 9100, 445, 22]
+                    var openList: [UInt16] = open80 ? [80] : []
+                    var remaining = sigPorts.count
+                    for p in sigPorts {
+                        self.probeTcp(ip: ip, port: p, timeoutSec: 0.24, gen: gen) { _, isOpen in
+                            if isOpen { openList.append(p) }
+                            remaining -= 1
+                            if remaining == 0 {
+                                finalizeHost(true, openList.sorted())
+                            }
+                        }
+                    }
+                } else {
+                    // Second quick check on Apple lockdownd / RTSP camera port in case port 80 was firewalled
+                    self.probeTcp(ip: ip, port: 554, timeoutSec: 0.18, gen: gen) { alive554, open554 in
+                        if alive554 || open554 {
+                            finalizeHost(true, open554 ? [554] : [])
+                        } else {
+                            self.probeTcp(ip: ip, port: 62078, timeoutSec: 0.16, gen: gen) { aliveIos, openIos in
+                                finalizeHost(aliveIos || openIos, openIos ? [62078] : [])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for _ in 0..<min(concurrency, total) {
+            step()
+        }
+    }
+
+    private func probeTcp(ip: String, port: UInt16, timeoutSec: Double, gen: Int, completion: @escaping (Bool, Bool) -> Void) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            completion(false, false)
+            return
+        }
+        let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: .tcp)
+        let guardOnce = ProbeCompletion { [weak self] alive, open in
+            conn.cancel()
+            if let self {
+                self.activeConnections.removeAll { $0 === conn }
+            }
+            completion(alive, open)
+        }
+        activeConnections.append(conn)
+
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                guardOnce.finish(alive: true, open: true)
+            case .failed(let error):
+                if case .posix(let code) = error, code == .ECONNREFUSED {
+                    guardOnce.finish(alive: true, open: false)
+                } else {
+                    guardOnce.finish(alive: false, open: false)
+                }
+            case .cancelled:
+                guardOnce.finish(alive: false, open: false)
+            default:
+                break
+            }
+        }
+        conn.start(queue: netQueue)
+
+        netQueue.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
+            if self?.wifiScanGeneration != gen {
+                guardOnce.finish(alive: false, open: false)
+            } else {
+                guardOnce.finish(alive: false, open: false)
+            }
+        }
+    }
+
+    private func recordLanHost(ip: String, octet: Int, openPorts: [UInt16]) {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let category: String
+        let label: String
+        if openPorts.contains(554) {
+            category = "camera"
+            label = "RTSP Stream (\(ip))"
+        } else if octet == 1 || octet == 254 {
+            category = "router"
+            label = "Wi-Fi Router (\(ip))"
+        } else if openPorts.contains(62078) {
+            category = "apple"
+            label = "iPhone / iPad (\(ip))"
+        } else if openPorts.contains(9100) {
+            category = "printer"
+            label = "Network Printer (\(ip))"
+        } else if openPorts.contains(445) || openPorts.contains(22) {
+            category = "computer"
+            label = "Computer / NAS (\(ip))"
+        } else if openPorts.contains(80) || openPorts.contains(443) || openPorts.contains(8080) {
+            category = "web"
+            label = "Smart / Web Host (\(ip))"
+        } else {
+            category = "device"
+            label = "Active LAN Device (\(ip))"
+        }
+
+        let portSummary = openPorts.isEmpty ? "LAN Active" : openPorts.map { ":\($0)" }.joined(separator: " ")
+        let key = "lan|\(ip)"
+        discoveredWifi[key] = [
+            "id": key,
+            "name": label,
+            "ip": ip,
+            "serviceType": portSummary,
+            "ports": openPorts.map { Int($0) },
+            "category": category,
+            "domain": "local",
+            "source": "lan",
+            "seenAt": nowMs
+        ]
+        emitWifiDevices()
+    }
+
+    private func emitWifiDevices() {
+        notifyListeners("wifiDevices", data: [
+            "devices": Array(discoveredWifi.values)
+        ])
     }
 
     @objc func stopWifiScan(_ call: CAPPluginCall) {
@@ -322,10 +571,11 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
     }
 
     private func stopWifiInternal() {
-        for browser in browsers {
-            browser.cancel()
-        }
+        wifiScanGeneration += 1
+        for browser in browsers { browser.cancel() }
         browsers.removeAll()
+        for conn in activeConnections { conn.cancel() }
+        activeConnections.removeAll()
         pathMonitor?.cancel()
         pathMonitor = nil
         discoveredWifi.removeAll()
@@ -357,7 +607,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         call.resolve(["running": false])
     }
 
-    // MARK: - Torch, Haptics, Settings
+    // MARK: - Torch, Haptics, Settings & App Review
 
     @objc func setTorch(_ call: CAPPluginCall) {
         let on = call.getBool("on") ?? false
@@ -412,9 +662,18 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
             call.resolve()
         }
     }
+
+    @objc func requestReview(_ call: CAPPluginCall) {
+        Task { @MainActor in
+            if let scene = self.bridge?.viewController?.view.window?.windowScene {
+                AppStore.requestReview(in: scene)
+            }
+            call.resolve()
+        }
+    }
 }
 
-// MARK: - Native StoreKit 2 Subscription Plugin
+// MARK: - Native StoreKit 2 Subscription Plugin (Weekly, Monthly, Yearly + Dynamic Free Trial)
 
 @objc(PingRadarStorePlugin)
 public final class PingRadarStorePlugin: CAPPlugin, CAPBridgedPlugin {
@@ -426,6 +685,7 @@ public final class PingRadarStorePlugin: CAPPlugin, CAPBridgedPlugin {
 
     private let productIDs = [
         "weekly": "app.pingradar.mobile.pro.weekly",
+        "monthly": "app.pingradar.mobile.pro.monthly",
         "yearly": "app.pingradar.mobile.pro.yearly"
     ]
     private var updates: Task<Void, Never>?
@@ -452,7 +712,7 @@ public final class PingRadarStorePlugin: CAPPlugin, CAPBridgedPlugin {
                       productIDs.values.contains(transaction.productID),
                       transaction.revocationDate == nil,
                       !transaction.isUpgraded else { continue }
-                call.resolve(["active": true])
+                call.resolve(["active": true, "productId": transaction.productID])
                 return
             }
             call.resolve(["active": false])
@@ -464,18 +724,38 @@ public final class PingRadarStorePlugin: CAPPlugin, CAPBridgedPlugin {
             displayedProducts.removeAll()
             do {
                 let products = try await Product.products(for: Array(productIDs.values))
-                var prices: [String: String] = [:]
+                var plans: [String: [String: Any]] = [:]
                 for (plan, id) in productIDs {
                     guard let product = products.first(where: { $0.id == id }),
                           product.type == .autoRenewable,
-                          let period = product.subscription?.subscriptionPeriod else { continue }
-                    let matchesWeekly = plan == "weekly" && ((period.unit == .week && period.value == 1) || (period.unit == .day && period.value == 7))
-                    let matchesYearly = plan == "yearly" && (period.unit == .year && period.value == 1)
-                    guard matchesWeekly || matchesYearly else { continue }
+                          let sub = product.subscription else { continue }
+                    let period = sub.subscriptionPeriod
+                    let okWeekly = plan == "weekly" && ((period.unit == .week && period.value == 1) || (period.unit == .day && period.value == 7))
+                    let okMonthly = plan == "monthly" && (period.unit == .month && period.value == 1)
+                    let okYearly = plan == "yearly" && (period.unit == .year && period.value == 1)
+                    guard okWeekly || okMonthly || okYearly else { continue }
+
+                    var trialDays = 0
+                    let eligible = await sub.isEligibleForIntroOffer
+                    if eligible, let intro = sub.introductoryOffer, intro.paymentMode == .freeTrial {
+                        let ip = intro.period
+                        switch ip.unit {
+                        case .day: trialDays = ip.value
+                        case .week: trialDays = ip.value * 7
+                        case .month: trialDays = ip.value * 30
+                        case .year: trialDays = ip.value * 365
+                        @unknown default: trialDays = 0
+                        }
+                    }
+
                     displayedProducts[plan] = product
-                    prices[plan] = product.displayPrice
+                    plans[plan] = [
+                        "displayPrice": product.displayPrice,
+                        "price": NSDecimalNumber(decimal: product.price).doubleValue,
+                        "trialDays": trialDays
+                    ]
                 }
-                call.resolve(["prices": prices])
+                call.resolve(["plans": plans])
             } catch {
                 call.reject("App Store unavailable")
             }

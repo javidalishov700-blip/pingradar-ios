@@ -5,6 +5,18 @@ import { t, getLang } from "./i18n";
 const Store = registerPlugin("PingRadarStore");
 const isIos = Capacitor.getPlatform() === "ios";
 
+const PERIOD_KEYS = {
+  yearly: "perYear",
+  monthly: "perMonth",
+  weekly: "perWeek",
+};
+
+const TITLE_KEYS = {
+  yearly: "planYearlyTitle",
+  monthly: "planMonthlyTitle",
+  weekly: "planWeeklyTitle",
+};
+
 export function createMembership(ads, onStateChanged) {
   let active = isIos ? null : false;
   let revision = 0;
@@ -14,8 +26,17 @@ export function createMembership(ads, onStateChanged) {
     return active === true;
   }
 
+  function getPassUntil() {
+    if (ads) return ads.passUntil();
+    try {
+      return Number(localStorage.getItem("pr_pass_until")) || 0;
+    } catch {
+      return 0;
+    }
+  }
+
   function hasFullAccess() {
-    return active === true || (ads ? ads.hasPass() : false);
+    return active === true || getPassUntil() > Date.now();
   }
 
   function emitChange() {
@@ -47,19 +68,40 @@ export function createMembership(ads, onStateChanged) {
     emitChange();
   }
 
+  // Compute genuine savings percentage strictly from live StoreKit prices (never hardcoded)
+  function computeSavings(plans) {
+    const out = {};
+    const wk = plans.weekly?.price || 0;
+    const mo = plans.monthly?.price || 0;
+    const yr = plans.yearly?.price || 0;
+    if (yr > 0 && mo > 0) {
+      const pct = Math.round((1 - yr / (mo * 12)) * 100);
+      if (pct >= 10 && pct <= 90) out.yearly = pct;
+    } else if (yr > 0 && wk > 0) {
+      const pct = Math.round((1 - yr / (wk * 52)) * 100);
+      if (pct >= 10 && pct <= 90) out.yearly = pct;
+    }
+    if (mo > 0 && wk > 0) {
+      const pct = Math.round((1 - mo / (wk * 4.333)) * 100);
+      if (pct >= 10 && pct <= 90) out.monthly = pct;
+    }
+    return out;
+  }
+
   function renderDialog() {
     if (!dialog) return;
-    const until = ads?.passUntil() || 0;
+    const until = getPassUntil();
     const passActive = until > Date.now() && !active;
-    const rewardBtn = dialog.querySelector("#pr-reward-btn");
+    const rewardWrap = dialog.querySelector("#pr-reward-wrap");
     const passNote = dialog.querySelector("#pr-pass-note");
-    const offersBox = dialog.querySelector("#pr-offers");
+    const paywallBody = dialog.querySelector("#pr-paywall-body");
     const manageBtn = dialog.querySelector("#pr-manage-btn");
     const renewalNote = dialog.querySelector("#pr-renewal");
     const subLead = dialog.querySelector("#pr-sub-lead");
 
-    if (rewardBtn) rewardBtn.hidden = (isIos && !ads) || active !== false || passActive;
+    if (rewardWrap) rewardWrap.hidden = (isIos && !ads) || active !== false || passActive;
     if (passNote) {
+      passNote.hidden = !passActive;
       passNote.textContent = passActive
         ? t("passActiveNote", {
             time: new Date(until).toLocaleTimeString(getLang(), {
@@ -69,11 +111,11 @@ export function createMembership(ads, onStateChanged) {
           })
         : "";
     }
-    if (offersBox) offersBox.hidden = !!active;
+    if (paywallBody) paywallBody.hidden = !!active;
     if (manageBtn) manageBtn.hidden = !active;
     if (renewalNote) renewalNote.hidden = !!active;
     if (subLead) {
-      subLead.textContent = active ? t("proActiveNote") : t("proBenefits");
+      subLead.textContent = active ? t("proActiveNote") : t("unlockLead");
     }
   }
 
@@ -83,25 +125,49 @@ export function createMembership(ads, onStateChanged) {
     dialog = box;
     box.className = "sheet pro-sheet";
     box.innerHTML = `
+      <div class="sheet-grabber" aria-hidden="true"></div>
       <div class="sheet-head">
         <h2>${contextTitle || t("unlockTitle")}</h2>
         <button class="icon-btn" id="pr-close" aria-label="${t("close")}">✕</button>
       </div>
       <p class="sheet-sub" id="pr-sub-lead"></p>
-      <p class="pass-note" id="pr-pass-note"></p>
-      <button class="btn btn-emerald" id="pr-reward-btn">
-        ▶ ${t("watchVideoBtn", { n: AD_CONFIG.rewardPassMinutes })}
-      </button>
-      <div class="offers-stack" id="pr-offers">
-        <button class="btn btn-plan featured" id="pr-yearly" disabled>
-          <span class="plan-badge">${t("bestValue")}</span>
-          <span class="plan-label">…</span>
-        </button>
-        <button class="btn btn-plan" id="pr-weekly" disabled>
-          <span class="plan-label">…</span>
+      <p class="pass-note" id="pr-pass-note" hidden></p>
+
+      <div id="pr-paywall-body">
+        <div class="plan-grid" id="pr-plans">
+          ${["yearly", "monthly", "weekly"]
+            .map(
+              (key) => `
+            <button type="button" class="plan-option" data-plan="${key}" hidden>
+              <div class="plan-left">
+                <span class="plan-radio"></span>
+                <div class="plan-meta">
+                  <div class="plan-title-row">
+                    <strong>${t(TITLE_KEYS[key])}</strong>
+                    <span class="save-chip" data-save="${key}" hidden></span>
+                    <span class="trial-chip" data-trial="${key}" hidden></span>
+                  </div>
+                  <span class="plan-sub" data-sub="${key}"></span>
+                </div>
+              </div>
+              <div class="plan-price" data-price="${key}">…</div>
+            </button>`,
+            )
+            .join("")}
+        </div>
+        <button class="btn btn-emerald btn-block" id="pr-cta" disabled>…</button>
+        <p class="cta-subline" id="pr-cta-sub"></p>
+      </div>
+
+      <button class="btn btn-secondary btn-block" id="pr-manage-btn" hidden>${t("manageSub")}</button>
+
+      <div id="pr-reward-wrap">
+        <div class="or-divider"><span>${t("orDivider")}</span></div>
+        <button class="btn btn-secondary btn-block" id="pr-reward-btn">
+          ▶ ${t("watchVideoBtn", { n: AD_CONFIG.rewardPassMinutes })}
         </button>
       </div>
-      <button class="btn btn-secondary" id="pr-manage-btn" hidden>${t("manageSub")}</button>
+
       <p class="status-line" id="pr-status" role="status"></p>
       <p class="legal-note" id="pr-renewal">${t("proRenewalNote")}</p>
       <div class="sheet-footer-links">
@@ -114,14 +180,79 @@ export function createMembership(ads, onStateChanged) {
     `;
 
     const status = box.querySelector("#pr-status");
-    const yearlyBtn = box.querySelector("#pr-yearly");
-    const weeklyBtn = box.querySelector("#pr-weekly");
-    let prices = {};
+    const ctaBtn = box.querySelector("#pr-cta");
+    const ctaSub = box.querySelector("#pr-cta-sub");
+    let plans = {};
+    let selectedPlan = "yearly";
     let pending = false;
 
+    function selectPlan(key) {
+      if (!plans[key]) return;
+      selectedPlan = key;
+      for (const el of box.querySelectorAll(".plan-option")) {
+        el.classList.toggle("selected", el.dataset.plan === selectedPlan);
+      }
+      const p = plans[selectedPlan];
+      const period = t(PERIOD_KEYS[selectedPlan]);
+      if (p.trialDays > 0) {
+        ctaBtn.textContent = t("ctaStartTrial", { n: p.trialDays });
+        ctaSub.textContent = t("trialSubline", {
+          n: p.trialDays,
+          price: p.displayPrice,
+          period,
+        });
+      } else {
+        ctaBtn.textContent = t("ctaContinue", { price: `${p.displayPrice} ${period}` });
+        ctaSub.textContent = t("paidSubline", { price: p.displayPrice, period });
+      }
+      syncButtons();
+    }
+
+    function applyPlans(loaded) {
+      plans = loaded || {};
+      const savings = computeSavings(plans);
+      const order = ["yearly", "monthly", "weekly"];
+      let firstAvailable = null;
+
+      for (const key of order) {
+        const row = box.querySelector(`.plan-option[data-plan="${key}"]`);
+        const info = plans[key];
+        if (!info) {
+          row.hidden = true;
+          continue;
+        }
+        if (!firstAvailable) firstAvailable = key;
+        row.hidden = false;
+        box.querySelector(`[data-price="${key}"]`).textContent = info.displayPrice;
+        box.querySelector(`[data-sub="${key}"]`).textContent = t(PERIOD_KEYS[key]);
+
+        const saveEl = box.querySelector(`[data-save="${key}"]`);
+        if (savings[key]) {
+          saveEl.hidden = false;
+          saveEl.textContent = t("saveBadge", { n: savings[key] });
+        } else {
+          saveEl.hidden = true;
+        }
+
+        const trialEl = box.querySelector(`[data-trial="${key}"]`);
+        if (info.trialDays > 0) {
+          trialEl.hidden = false;
+          trialEl.textContent = t("trialPill", { n: info.trialDays });
+        } else {
+          trialEl.hidden = true;
+        }
+      }
+
+      if (firstAvailable) {
+        selectPlan(plans.yearly ? "yearly" : firstAvailable);
+      } else {
+        ctaBtn.textContent = t("plansUnavailable");
+        ctaBtn.disabled = true;
+      }
+    }
+
     function syncButtons() {
-      weeklyBtn.disabled = pending || !prices.weekly;
-      yearlyBtn.disabled = pending || !prices.yearly;
+      ctaBtn.disabled = pending || !plans[selectedPlan];
       for (const sel of ["#pr-reward-btn", "#pr-manage-btn", "#pr-restore"]) {
         const el = box.querySelector(sel);
         if (el) el.disabled = pending;
@@ -135,20 +266,41 @@ export function createMembership(ads, onStateChanged) {
     };
 
     box.onclick = async (e) => {
+      const planBtn = e.target.closest(".plan-option");
+      if (planBtn && !pending) {
+        selectPlan(planBtn.dataset.plan);
+        return;
+      }
+
       const btn = e.target.closest("button");
       if (!btn) return;
       if (btn.id === "pr-close") return box.close();
       if (pending) return;
-      pending = true;
-      syncButtons();
-      status.textContent = "";
+
+      if (btn.id === "pr-reward-btn" || btn.id === "pr-manage-btn" || btn.id === "pr-restore" || btn.id === "pr-cta") {
+        pending = true;
+        syncButtons();
+        status.textContent = "";
+      } else {
+        return;
+      }
 
       try {
         if (btn.id === "pr-reward-btn") {
           status.textContent = t("watchVideoLoading");
-          const ok = ads
-            ? await ads.unlockPass(() => box.open && dialog === box)
-            : true;
+          let ok = false;
+          if (ads) {
+            ok = await ads.unlockPass(() => box.open && dialog === box);
+          } else {
+            try {
+              localStorage.setItem(
+                "pr_pass_until",
+                String(Date.now() + AD_CONFIG.rewardPassMinutes * 60_000),
+              );
+            } catch {}
+            ok = true;
+            onStateChanged?.();
+          }
           if (ok) {
             box.close();
             onUnlocked?.();
@@ -172,10 +324,15 @@ export function createMembership(ads, onStateChanged) {
           }
           return;
         }
-        if (btn.id === "pr-weekly" || btn.id === "pr-yearly") {
-          const { result } = await Store.subscribe({
-            plan: btn.id === "pr-yearly" ? "yearly" : "weekly",
-          });
+        if (btn.id === "pr-cta") {
+          if (!isIos) {
+            active = true;
+            emitChange();
+            box.close();
+            onUnlocked?.();
+            return;
+          }
+          const { result } = await Store.subscribe({ plan: selectedPlan });
           if (result === "pending") {
             status.textContent = t("awaitingApproval");
             return;
@@ -208,38 +365,18 @@ export function createMembership(ads, onStateChanged) {
 
     if (isIos) {
       Store.offer()
-        .then((offer) => {
-          prices = offer.prices || {};
-          if (!prices.weekly && !prices.yearly) throw new Error();
-          yearlyBtn.hidden = !prices.yearly;
-          weeklyBtn.hidden = !prices.weekly;
-          if (prices.yearly) {
-            yearlyBtn.querySelector(".plan-label").textContent = t(
-              "proSubscribeYearly",
-              { price: prices.yearly },
-            );
-          }
-          if (prices.weekly) {
-            weeklyBtn.querySelector(".plan-label").textContent = t(
-              "proSubscribeWeekly",
-              { price: prices.weekly },
-            );
-          }
-          syncButtons();
-        })
+        .then((offer) => applyPlans(offer.plans || {}))
         .catch(() => {
-          yearlyBtn.querySelector(".plan-label").textContent = t("plansUnavailable");
-          weeklyBtn.hidden = true;
+          ctaBtn.textContent = t("plansUnavailable");
+          ctaBtn.disabled = true;
         });
     } else {
-      prices = { weekly: "$2.99", yearly: "$19.99" };
-      yearlyBtn.querySelector(".plan-label").textContent = t("proSubscribeYearly", {
-        price: prices.yearly,
+      // Realistic preview of the 3-plan pricing + dynamic 3-day trial & real computed savings
+      applyPlans({
+        yearly: { displayPrice: "$24.99", price: 24.99, trialDays: 3 },
+        monthly: { displayPrice: "$6.99", price: 6.99, trialDays: 3 },
+        weekly: { displayPrice: "$2.99", price: 2.99, trialDays: 0 },
       });
-      weeklyBtn.querySelector(".plan-label").textContent = t("proSubscribeWeekly", {
-        price: prices.weekly,
-      });
-      syncButtons();
     }
   }
 
@@ -250,9 +387,7 @@ export function createMembership(ads, onStateChanged) {
     if (!document.hidden) void refresh();
   });
   setInterval(() => {
-    if (!document.hidden) {
-      if (ads?.hasPass()) onStateChanged?.();
-    }
+    if (!document.hidden && ads?.hasPass()) onStateChanged?.();
   }, 30_000);
   setInterval(() => {
     if (!document.hidden) void refresh();

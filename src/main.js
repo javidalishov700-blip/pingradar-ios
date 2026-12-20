@@ -21,26 +21,37 @@ import {
   Home,
   Laptop,
   Globe,
+  Router,
   Volume2,
   VolumeX,
   Vibrate,
   Flashlight,
   Radar,
   RefreshCw,
+  ShieldCheck,
+  Pencil,
+  createElement,
 } from "lucide";
-import { createElement } from "lucide";
-import { t, getLang, setLang } from "./i18n";
-import { sensors, isNative, rssiToProximity, proximityZone } from "./sensors";
-import { createRadarScope, createProximityDial, createEmfWaveCanvas } from "./radar-canvas";
+import { t, setLang } from "./i18n";
+import {
+  sensors,
+  isNative,
+  rssiToProximity,
+  estimateMeters,
+  proximityZone,
+  decodeBleServices,
+} from "./sensors";
+import {
+  createRadarScope,
+  createProximityDial,
+  createEmfWaveCanvas,
+} from "./radar-canvas";
 import { createAds } from "./ads";
 import { createMembership } from "./store";
 import { playSonarPing, playSpikeTick } from "./audio";
 
 const $ = (sel, root = document) => root.querySelector(sel);
-
-function iconEl(iconDef) {
-  return createElement(iconDef);
-}
+const iconEl = (def) => createElement(def);
 
 function loadJSON(key, fallback) {
   try {
@@ -59,15 +70,12 @@ function saveJSON(key, val) {
   }
 }
 
-// Persistent preferences & Saved Devices ("My Devices")
+// Persistent preferences & My Devices Watchlist
 let savedDevices = loadJSON("pr_saved_devices", {});
 let soundEnabled = loadJSON("pr_sound", true);
 let hapticsEnabled = loadJSON("pr_haptics", true);
-let introDismissed = loadJSON("pr_intro_seen", false);
 
-// Free daily Pro-tool allowance (2 free Tracking/Wi-Fi sessions per day so users
-// and App Store reviewers experience full capabilities immediately before
-// seeing the Rewarded Video 20-min Pass / Pro unlock option)
+// Free daily Pro sessions (2/day so first launch & Apple Review work smoothly)
 function freeUsesLeftToday() {
   const day = new Date().toDateString();
   const data = loadJSON("pr_free_uses", { day, used: 0 });
@@ -82,25 +90,39 @@ function consumeFreeUse() {
   saveJSON("pr_free_uses", { day, used });
 }
 
-// Application state
+function recordHelpfulSession() {
+  const count = (Number(loadJSON("pr_sessions", 0)) || 0) + 1;
+  saveJSON("pr_sessions", count);
+  if (count === 3 && !loadJSON("pr_review_asked", false)) {
+    saveJSON("pr_review_asked", true);
+    void sensors.requestReview?.().catch(() => {});
+  }
+}
+
 const state = {
-  tab: "ble", // ble | wifi | emf | optic
+  tab: "ble",
   bleState: "unknown",
   bleScanning: false,
-  bleMap: new Map(), // id -> { id, name, brand, hint, rssi, smoothRssi, proximity, peakRssi, seenAt, history[] }
+  bleMap: new Map(),
   bleFilter: "all",
   bleQuery: "",
   wifiScanning: false,
   wifiOn: true,
+  wifiLocalIp: "",
+  wifiSubnet: "",
+  wifiProgress: 0,
+  wifiFilter: "all",
   wifiDevices: [],
   emfRunning: false,
   emfAvailable: true,
   emfCurrent: { x: 0, y: 0, z: 0, total: 0 },
   emfBaseline: 45,
+  emfPeak: 0,
   emfSamples: [],
   opticRunning: false,
   opticFilter: "red",
-  opticTorch: false,
+  opticZoom: 1,
+  opticTorchMode: "off", // off | on | strobe
   opticError: "",
   privacyRequired: false,
   trackingId: null,
@@ -110,10 +132,11 @@ let stopRadarAnim = null;
 let stopEmfAnim = null;
 let stopTrackerAnim = null;
 let trackerPulseTimer = null;
+let strobeTimer = null;
 let opticStream = null;
 let lastEmfTickAt = 0;
 
-// Ads & Membership (native iOS AdMob + StoreKit 2)
+// Native iOS AdMob & StoreKit 2
 const ads =
   Capacitor.getPlatform() === "ios"
     ? createAds(
@@ -143,7 +166,6 @@ function syncBanner() {
   ads.banner(shouldShow);
 }
 
-// Require Pro, active 20-min Reward Pass, or free daily allowance
 function ensureProFeature(contextTitle, onGranted) {
   if (membership.hasFullAccess()) {
     onGranted();
@@ -154,22 +176,19 @@ function ensureProFeature(contextTitle, onGranted) {
     onGranted();
     return;
   }
-  membership.open({
-    contextTitle,
-    onUnlocked: onGranted,
-  });
+  membership.open({ contextTitle, onUnlocked: onGranted });
 }
 
-// Categorization helpers
+// Helpers
 function inferBleCategory(d) {
-  const lower = `${d.name || ""} ${d.brand || ""}`.toLowerCase();
-  if (d.hint === "audio" || /airpods|buds|beats|headphone|wh-|wf-|bose|jbl|sony|earbud|speaker/.test(lower)) {
+  const lower = `${d.name || ""} ${d.brand || ""} ${d.modelHint || ""}`.toLowerCase();
+  if (d.hint === "audio" || /airpods|buds|beats|headphone|wh-|wf-|bose|jbl|sony|earbud|speaker|sennheiser|jabra/.test(lower)) {
     return "audio";
   }
-  if (d.hint === "tracker" || /airtag|tile|smarttag|chipolo|tracker/.test(lower)) {
+  if (d.hint === "tracker" || /airtag|find my|tile|smarttag|chipolo|tracker/.test(lower)) {
     return "tracker";
   }
-  if (d.hint === "watch" || /watch|band|garmin|fitbit|ring|whoop/.test(lower)) {
+  if (d.hint === "watch" || /watch|band|garmin|fitbit|ring|oura|whoop/.test(lower)) {
     return "watch";
   }
   return "device";
@@ -184,6 +203,7 @@ function bleIcon(cat) {
 
 function wifiIcon(cat) {
   switch (cat) {
+    case "router": return Router;
     case "camera": return Camera;
     case "media": return Tv;
     case "speaker": return Speaker;
@@ -197,6 +217,7 @@ function wifiIcon(cat) {
 
 function categoryLabel(cat) {
   const map = {
+    router: "catRouter",
     camera: "catCamera",
     media: "catMedia",
     speaker: "catSpeaker",
@@ -216,42 +237,73 @@ function categoryLabel(cat) {
 function displayBleName(d) {
   if (savedDevices[d.id]?.label) return savedDevices[d.id].label;
   if (d.name) return d.name;
-  if (d.brand) {
-    const cat = inferBleCategory(d);
-    return `${d.brand} ${categoryLabel(cat)}`;
-  }
+  if (d.modelHint) return d.modelHint;
+  if (d.brand) return `${d.brand} ${categoryLabel(inferBleCategory(d))}`;
   return t("unnamedDevice");
+}
+
+function formatAge(seenAt) {
+  if (!seenAt) return t("outOfRange");
+  const sec = Math.floor((Date.now() - seenAt) / 1000);
+  if (sec <= 4) return t("lastSeenNow");
+  if (sec < 60) return t("lastSeenSec", { n: sec });
+  return t("lastSeenMin", { n: Math.floor(sec / 60) });
 }
 
 function getFilteredBleDevices() {
   const now = Date.now();
   const q = state.bleQuery.trim().toLowerCase();
   const out = [];
+  const seenIds = new Set();
+
   for (const d of state.bleMap.values()) {
-    if (now - d.seenAt > 45_000 && !savedDevices[d.id]) continue;
+    const isSaved = !!savedDevices[d.id];
+    if (now - d.seenAt > 45_000 && !isSaved) continue;
+    seenIds.add(d.id);
     const cat = inferBleCategory(d);
-    if (state.bleFilter === "saved" && !savedDevices[d.id]) continue;
+    if (state.bleFilter === "saved" && !isSaved) continue;
     if (state.bleFilter === "audio" && cat !== "audio") continue;
     if (state.bleFilter === "apple" && d.brand !== "Apple") continue;
     if (state.bleFilter === "trackers" && cat !== "tracker") continue;
     if (q) {
-      const hay = `${displayBleName(d)} ${d.brand || ""} ${d.id}`.toLowerCase();
+      const svcs = decodeBleServices(d.services).join(" ");
+      const hay = `${displayBleName(d)} ${d.brand || ""} ${d.modelHint || ""} ${svcs}`.toLowerCase();
       if (!hay.includes(q)) continue;
     }
-    out.push(d);
+    out.push({ ...d, stale: now - d.seenAt > 20_000 });
   }
+
+  // Include saved devices that are currently out of range when viewing My Devices
+  if (state.bleFilter === "saved") {
+    for (const [id, meta] of Object.entries(savedDevices)) {
+      if (seenIds.has(id)) continue;
+      if (q && !`${meta.label} ${meta.brand || ""}`.toLowerCase().includes(q)) continue;
+      out.push({
+        id,
+        name: meta.label,
+        brand: meta.brand || "",
+        hint: meta.hint || "",
+        rssi: -99,
+        smoothRssi: -99,
+        proximity: 0,
+        peakRssi: meta.lastRssi || -99,
+        seenAt: meta.lastSeenAt || 0,
+        history: [],
+        services: [],
+        stale: true,
+      });
+    }
+  }
+
   out.sort((a, b) => {
-    const aSaved = savedDevices[a.id] ? 1 : 0;
-    const bSaved = savedDevices[b.id] ? 1 : 0;
-    if (state.bleFilter === "saved" && aSaved !== bSaved) return bSaved - aSaved;
+    if (a.stale !== b.stale) return a.stale ? 1 : -1;
     return b.proximity - a.proximity;
   });
   return out;
 }
 
-// Signal bars HTML
 function signalBarsHtml(pct, tone) {
-  const lit = pct >= 78 ? 4 : pct >= 55 ? 3 : pct >= 30 ? 2 : 1;
+  const lit = pct >= 78 ? 4 : pct >= 55 ? 3 : pct >= 30 ? 2 : pct > 0 ? 1 : 0;
   const cls = tone === "hot" ? "" : tone === "warm" ? "warm" : "cold";
   return `<span class="sig-bars ${cls}">${[1, 2, 3, 4]
     .map((n) => `<span class="${n <= lit ? "lit" : ""}"></span>`)
@@ -259,7 +311,7 @@ function signalBarsHtml(pct, tone) {
 }
 
 // ---------------------------------------------------------
-// Shell & Top Bar
+// App Shell & Top Bar
 // ---------------------------------------------------------
 function mountShell() {
   const root = $("#app");
@@ -271,7 +323,8 @@ function mountShell() {
         ${!isNative ? `<span class="preview-tag">${t("previewBadge")}</span>` : ""}
       </div>
       <div class="top-actions">
-        <button class="pro-chip" id="top-pro-btn"></button>
+        <button class="top-pill" id="top-audit-btn"></button>
+        <button class="top-pill" id="top-pro-btn"></button>
         <button class="icon-btn" id="top-settings-btn" aria-label="${t("settingsTitle")}"></button>
       </div>
     </header>
@@ -283,6 +336,10 @@ function mountShell() {
       <button class="tab-btn" data-tab="optic"></button>
     </nav>
   `;
+
+  const auditBtn = $("#top-audit-btn");
+  auditBtn.append(iconEl(ShieldCheck), Object.assign(document.createElement("span"), { textContent: t("roomAuditBtn") }));
+  auditBtn.onclick = () => ensureProFeature(t("auditTitle"), openRoomAudit);
 
   $("#top-settings-btn").append(iconEl(Settings));
   $("#top-settings-btn").onclick = openSettings;
@@ -310,7 +367,7 @@ function updateTopBar() {
   chip.innerHTML = "";
   chip.append(iconEl(Crown));
   const label = document.createElement("span");
-  chip.className = "pro-chip";
+  chip.className = "top-pill";
   if (membership.isPro()) {
     chip.classList.add("active");
     label.textContent = t("proActive");
@@ -333,15 +390,9 @@ function cleanupTabResources(nextTab) {
     stopEmfAnim();
     stopEmfAnim = null;
   }
-  if (nextTab !== "optic" && state.opticRunning) {
-    stopOpticCamera();
-  }
-  if (nextTab !== "emf" && state.emfRunning) {
-    void stopEmfSensor();
-  }
-  if (nextTab !== "wifi" && state.wifiScanning) {
-    void stopWifiScan();
-  }
+  if (nextTab !== "optic" && state.opticRunning) stopOpticCamera();
+  if (nextTab !== "emf" && state.emfRunning) void stopEmfSensor();
+  if (nextTab !== "wifi" && state.wifiScanning) void stopWifiScan();
 }
 
 function switchTab(nextTab) {
@@ -368,24 +419,13 @@ function renderTab() {
 function renderBleTab() {
   const stage = $("#stage");
   stage.innerHTML = `
-    ${
-      !introDismissed
-        ? `<aside class="intro-card" id="intro-card">
-            <div>
-              <strong>${t("introTitle")}</strong>
-              <p>${t("introBody")}</p>
-            </div>
-            <button class="btn btn-secondary btn-sm" id="dismiss-intro">${t("gotIt")}</button>
-          </aside>`
-        : ""
-    }
     <section class="instrument-panel">
       <div class="radar-stage">
         <canvas class="radar-canvas" id="ble-radar-canvas" aria-hidden="true"></canvas>
         <div class="radar-meta">
           <div class="status-row">
             <span class="live-dot ${state.bleScanning ? "on" : ""}" id="ble-live-dot"></span>
-            <span id="ble-status-text">${state.bleScanning ? t("scanStop") : t("scanPaused")}</span>
+            <span id="ble-status-text">${state.bleScanning ? t("scanActive") : t("scanPaused")}</span>
           </div>
           <div class="count-big" id="ble-count-text">${t("devicesFound", { n: getFilteredBleDevices().length })}</div>
           <button class="btn ${state.bleScanning ? "btn-secondary" : "btn-emerald"}" id="ble-toggle-btn"></button>
@@ -395,7 +435,7 @@ function renderBleTab() {
 
     <div class="controls-bar">
       <div class="search-wrap" id="ble-search-wrap">
-        <input class="search-input" id="ble-search" type="search" value="${state.bleQuery.replace(/"/g, "&quot;")}" placeholder="${t("searchPlaceholder")}" />
+        <input class="search-input" id="ble-search" type="search" value="${escapeHtml(state.bleQuery)}" placeholder="${t("searchPlaceholder")}" />
       </div>
       <div class="filter-pills" id="ble-filters">
         ${[
@@ -418,17 +458,11 @@ function renderBleTab() {
 
   $("#ble-search-wrap").prepend(iconEl(Search));
   const toggleBtn = $("#ble-toggle-btn");
-  toggleBtn.append(iconEl(Radar), document.createTextNode(state.bleScanning ? t("wifiScanStop") : t("scanStart")));
+  toggleBtn.append(iconEl(Radar), document.createTextNode(state.bleScanning ? t("scanStop") : t("scanStart")));
   toggleBtn.onclick = () => {
     if (state.bleScanning) void stopBleScan();
     else void startBleScan();
   };
-
-  $("#dismiss-intro")?.addEventListener("click", () => {
-    introDismissed = true;
-    saveJSON("pr_intro_seen", true);
-    $("#intro-card")?.remove();
-  });
 
   $("#ble-search").oninput = (e) => {
     state.bleQuery = e.target.value;
@@ -445,10 +479,9 @@ function renderBleTab() {
     updateBleListDom();
   };
 
-  const canvas = $("#ble-radar-canvas");
-  stopRadarAnim = createRadarScope(canvas, () => ({
+  stopRadarAnim = createRadarScope($("#ble-radar-canvas"), () => ({
     scanning: state.bleScanning,
-    devices: getFilteredBleDevices(),
+    devices: getFilteredBleDevices().filter((d) => !d.stale),
     savedIds: new Set(Object.keys(savedDevices)),
   }));
 
@@ -466,11 +499,11 @@ function updateBleListDom() {
   const btn = $("#ble-toggle-btn");
 
   if (dot) dot.className = `live-dot ${state.bleScanning ? "on" : ""}`;
-  if (st) st.textContent = state.bleScanning ? t("scanStop") : t("scanPaused");
+  if (st) st.textContent = state.bleScanning ? t("scanActive") : t("scanPaused");
   if (btn) {
     btn.className = `btn ${state.bleScanning ? "btn-secondary" : "btn-emerald"}`;
     btn.innerHTML = "";
-    btn.append(iconEl(Radar), document.createTextNode(state.bleScanning ? t("wifiScanStop") : t("scanStart")));
+    btn.append(iconEl(Radar), document.createTextNode(state.bleScanning ? t("scanStop") : t("scanStart")));
   }
 
   if (state.bleState === "poweredOff") {
@@ -485,24 +518,23 @@ function updateBleListDom() {
   }
 
   const devices = getFilteredBleDevices();
-  if (cnt) cnt.textContent = t("devicesFound", { n: devices.length });
+  if (cnt) cnt.textContent = t("devicesFound", { n: devices.filter((d) => !d.stale).length });
 
   if (!devices.length) {
     listEl.innerHTML = `<div class="empty-box"><p>${t("emptyBle")}</p></div>`;
     return;
   }
 
-  const now = Date.now();
   listEl.innerHTML = "";
   for (const d of devices) {
     const cat = inferBleCategory(d);
     const zone = proximityZone(d.proximity);
     const isSaved = !!savedDevices[d.id];
-    const ageSec = Math.floor((now - d.seenAt) / 1000);
-    const ageText = ageSec <= 3 ? t("lastSeenNow") : t("lastSeenSec", { n: ageSec });
+    const distStr = d.stale ? t("outOfRange") : estimateMeters(d.smoothRssi, d.txPower);
+    const ageStr = formatAge(d.seenAt);
 
     const row = document.createElement("div");
-    row.className = "device-row";
+    row.className = `device-row ${d.stale ? "stale" : ""}`;
 
     const icBox = document.createElement("div");
     icBox.className = `dev-icon ${isSaved ? "saved" : ""}`;
@@ -514,9 +546,9 @@ function updateBleListDom() {
       <div class="dev-name">${escapeHtml(displayBleName(d))}</div>
       <div class="dev-sub">
         <span class="tag">${escapeHtml(d.brand || categoryLabel(cat))}</span>
-        <span>${t(zone.dist)}</span>
+        <span>${distStr}</span>
         <span>·</span>
-        <span>${ageText}</span>
+        <span>${ageStr}</span>
       </div>
     `;
 
@@ -526,13 +558,12 @@ function updateBleListDom() {
     const rssiCol = document.createElement("div");
     rssiCol.className = "rssi-col";
     const pctCls = zone.tone === "hot" ? "" : zone.tone === "warm" ? "warm" : "cold";
-    rssiCol.innerHTML = `
-      <div class="rssi-pct ${pctCls}">${d.proximity}%</div>
-      <div class="rssi-dbm">${Math.round(d.smoothRssi)} dBm</div>
-    `;
+    rssiCol.innerHTML = d.stale
+      ? `<div class="rssi-dbm">—</div>`
+      : `<div class="rssi-pct ${pctCls}">${d.proximity}%</div><div class="rssi-dbm">${Math.round(d.smoothRssi)} dBm</div>`;
 
     const barsWrap = document.createElement("div");
-    barsWrap.innerHTML = signalBarsHtml(d.proximity, zone.tone);
+    barsWrap.innerHTML = signalBarsHtml(d.stale ? 0 : d.proximity, zone.tone);
 
     const starBtn = document.createElement("button");
     starBtn.className = `star-btn ${isSaved ? "on" : ""}`;
@@ -558,9 +589,11 @@ function toggleSavedDevice(d) {
   } else {
     savedDevices[d.id] = {
       id: d.id,
-      label: d.name || `${d.brand || "BLE"} ${categoryLabel(inferBleCategory(d))}`,
+      label: displayBleName(d),
       brand: d.brand || "",
       hint: d.hint || "",
+      lastSeenAt: d.seenAt || Date.now(),
+      lastRssi: Math.round(d.smoothRssi || d.rssi || -99),
     };
   }
   saveJSON("pr_saved_devices", savedDevices);
@@ -589,21 +622,29 @@ async function stopBleScan() {
 }
 
 // ---------------------------------------------------------
-// PROXIMITY TRACKER SHEET (Hot/Cold Radar + Haptics + Sonar)
+// PROXIMITY TRACKER SHEET (Hot/Cold Radar + Rename + Services)
 // ---------------------------------------------------------
 function openProximityTracker(deviceId) {
   if (!state.bleScanning) void startBleScan();
   state.trackingId = deviceId;
 
-  const dev = state.bleMap.get(deviceId);
-  const title = dev ? displayBleName(dev) : t("trackerTitle");
+  const dev = state.bleMap.get(deviceId) || { id: deviceId, name: savedDevices[deviceId]?.label || "", services: [] };
+  const decodedServices = decodeBleServices(dev.services);
 
   const box = document.createElement("dialog");
   box.className = "sheet tracker-sheet";
   box.innerHTML = `
+    <div class="sheet-grabber" aria-hidden="true"></div>
     <div class="sheet-head">
-      <h2>${escapeHtml(title)}</h2>
-      <button class="icon-btn" id="trk-close" aria-label="${t("close")}">✕</button>
+      <h2 id="trk-title">${escapeHtml(displayBleName(dev))}</h2>
+      <div class="sheet-head-actions">
+        <button class="icon-btn" id="trk-rename-toggle" aria-label="${t("renameDevice")}"></button>
+        <button class="icon-btn" id="trk-close" aria-label="${t("close")}">✕</button>
+      </div>
+    </div>
+    <div class="rename-bar" id="trk-rename-bar" hidden>
+      <input type="text" id="trk-rename-input" maxlength="32" placeholder="${t("renamePlaceholder")}" />
+      <button class="btn btn-emerald btn-sm" id="trk-rename-save">${t("renameSave")}</button>
     </div>
     <canvas class="tracker-dial" id="trk-dial"></canvas>
     <div class="tracker-zone">
@@ -613,13 +654,50 @@ function openProximityTracker(deviceId) {
     <div class="tracker-stats">
       <div class="stat-tile"><small>${t("signalDbm")}</small><strong id="trk-rssi">—</strong></div>
       <div class="stat-tile"><small>${t("peakSignal")}</small><strong id="trk-peak">—</strong></div>
+      <div class="stat-tile"><small>${t("estDistance")}</small><strong id="trk-meters">—</strong></div>
     </div>
+    ${
+      decodedServices.length
+        ? `<div class="service-chips">${decodedServices
+            .map((s) => `<span class="tag">${escapeHtml(s)}</span>`)
+            .join("")}</div>`
+        : ""
+    }
     <p class="sheet-sub" style="text-align:center">${t("trackerHint")}</p>
     <div class="action-row">
       <button class="btn btn-secondary ${soundEnabled ? "active" : ""}" id="trk-sound"></button>
       <button class="btn btn-secondary ${hapticsEnabled ? "active" : ""}" id="trk-haptic"></button>
     </div>
   `;
+
+  box.querySelector("#trk-rename-toggle").append(iconEl(Pencil));
+  const renameBar = box.querySelector("#trk-rename-bar");
+  const renameInput = box.querySelector("#trk-rename-input");
+  box.querySelector("#trk-rename-toggle").onclick = () => {
+    renameBar.hidden = !renameBar.hidden;
+    if (!renameBar.hidden) {
+      const cur = state.bleMap.get(deviceId) || dev;
+      renameInput.value = displayBleName(cur);
+      renameInput.focus();
+    }
+  };
+  box.querySelector("#trk-rename-save").onclick = () => {
+    const label = renameInput.value.trim();
+    if (!label) return;
+    const cur = state.bleMap.get(deviceId) || dev;
+    savedDevices[deviceId] = {
+      id: deviceId,
+      label,
+      brand: cur.brand || "",
+      hint: cur.hint || "",
+      lastSeenAt: cur.seenAt || Date.now(),
+      lastRssi: Math.round(cur.smoothRssi || cur.rssi || -99),
+    };
+    saveJSON("pr_saved_devices", savedDevices);
+    box.querySelector("#trk-title").textContent = label;
+    renameBar.hidden = true;
+    updateBleListDom();
+  };
 
   function syncTrackerControls() {
     const sBtn = box.querySelector("#trk-sound");
@@ -637,10 +715,12 @@ function openProximityTracker(deviceId) {
     const cur = state.bleMap.get(deviceId);
     if (!cur) return;
     const z = proximityZone(cur.proximity);
+    const meters = estimateMeters(cur.smoothRssi, cur.txPower);
     box.querySelector("#trk-zone-label").textContent = t(z.key);
-    box.querySelector("#trk-dist-label").textContent = t(z.dist);
+    box.querySelector("#trk-dist-label").textContent = meters;
     box.querySelector("#trk-rssi").textContent = `${Math.round(cur.smoothRssi)} dBm`;
     box.querySelector("#trk-peak").textContent = `${Math.round(cur.peakRssi)} dBm`;
+    box.querySelector("#trk-meters").textContent = meters;
   }
 
   function schedulePulse() {
@@ -654,8 +734,8 @@ function openProximityTracker(deviceId) {
       const style = pct >= 78 ? "heavy" : pct >= 48 ? "medium" : "light";
       void sensors.pulseHaptic({ style }).catch(() => {});
     }
-    const interval = Math.round(1150 - p01 * 920);
-    trackerPulseTimer = setTimeout(schedulePulse, Math.max(210, interval));
+    const interval = Math.round(1120 - p01 * 900);
+    trackerPulseTimer = setTimeout(schedulePulse, Math.max(200, interval));
   }
 
   box.querySelector("#trk-sound").onclick = () => {
@@ -679,7 +759,7 @@ function openProximityTracker(deviceId) {
     state.trackingId = null;
     box.remove();
     syncBanner();
-    // Respectful interstitial opportunity after completing a tracking session
+    recordHelpfulSession();
     void ads?.showInterstitialIfReady();
   };
 
@@ -701,7 +781,7 @@ function openProximityTracker(deviceId) {
 }
 
 // ---------------------------------------------------------
-// TAB 2: LOCAL WI-FI / LAN NETWORK SCANNER
+// TAB 2: LOCAL WI-FI / LAN SUBNET + BONJOUR SCANNER
 // ---------------------------------------------------------
 function renderWifiTab() {
   const stage = $("#stage");
@@ -711,37 +791,91 @@ function renderWifiTab() {
       <p>${t("wifiSubtitle")}</p>
     </div>
     <section class="instrument-panel">
-      <div class="status-row" style="margin-bottom:10px">
-        <span class="live-dot ${state.wifiScanning ? "on" : ""}" id="wifi-dot"></span>
-        <span id="wifi-count">${t("wifiFound", { n: state.wifiDevices.length })}</span>
+      <div class="net-meta-bar">
+        <div class="status-row">
+          <span class="live-dot ${state.wifiScanning ? "on" : ""}" id="wifi-dot"></span>
+          <span id="wifi-count">${
+            state.wifiScanning && state.wifiProgress < 100
+              ? t("wifiScanningPct", { n: state.wifiProgress })
+              : t("wifiFound", { n: state.wifiDevices.length })
+          }</span>
+        </div>
+        <span class="mono-chip" id="wifi-local-ip" ${state.wifiLocalIp ? "" : "hidden"}>${
+          state.wifiLocalIp ? t("wifiLocalIp", { ip: state.wifiLocalIp }) : ""
+        }</span>
+      </div>
+      <div class="progress-track" id="wifi-progress-wrap" ${state.wifiScanning || state.wifiProgress > 0 ? "" : "hidden"}>
+        <div class="progress-fill" id="wifi-progress-fill" style="width:${state.wifiProgress}%"></div>
       </div>
       <button class="btn ${state.wifiScanning ? "btn-secondary" : "btn-emerald"} btn-block" id="wifi-toggle-btn"></button>
     </section>
+
+    <div class="controls-bar">
+      <div class="filter-pills" id="wifi-filters">
+        ${[
+          ["all", "wifiFilterAll"],
+          ["camera", "wifiFilterCam"],
+          ["media", "wifiFilterMedia"],
+          ["lan", "wifiFilterLan"],
+        ]
+          .map(
+            ([k, key]) =>
+              `<button class="pill ${state.wifiFilter === k ? "active" : ""}" data-wf="${k}">${t(key)}</button>`,
+          )
+          .join("")}
+      </div>
+    </div>
+
     <div class="device-list" id="wifi-list"></div>
   `;
 
   const btn = $("#wifi-toggle-btn");
   btn.append(iconEl(RefreshCw), document.createTextNode(state.wifiScanning ? t("wifiScanStop") : t("wifiScanStart")));
   btn.onclick = () => {
-    if (state.wifiScanning) {
-      void stopWifiScan();
-    } else {
-      ensureProFeature(t("wifiTitle"), () => void startWifiScan());
-    }
+    if (state.wifiScanning) void stopWifiScan();
+    else ensureProFeature(t("wifiTitle"), () => void startWifiScan());
   };
+
+  $("#wifi-filters").onclick = (e) => {
+    const pill = e.target.closest(".pill");
+    if (!pill) return;
+    state.wifiFilter = pill.dataset.wf;
+    for (const p of document.querySelectorAll("#wifi-filters .pill")) {
+      p.classList.toggle("active", p.dataset.wf === state.wifiFilter);
+    }
+    updateWifiDom();
+  };
+
   updateWifiDom();
 }
 
 function updateWifiDom() {
   if (state.tab !== "wifi") return;
   const list = $("#wifi-list");
+  if (!list) return;
+
   const dot = $("#wifi-dot");
   const cnt = $("#wifi-count");
   const btn = $("#wifi-toggle-btn");
-  if (!list) return;
+  const ipChip = $("#wifi-local-ip");
+  const pWrap = $("#wifi-progress-wrap");
+  const pFill = $("#wifi-progress-fill");
 
   if (dot) dot.className = `live-dot ${state.wifiScanning ? "on" : ""}`;
-  if (cnt) cnt.textContent = t("wifiFound", { n: state.wifiDevices.length });
+  if (cnt) {
+    cnt.textContent =
+      state.wifiScanning && state.wifiProgress < 100
+        ? t("wifiScanningPct", { n: state.wifiProgress })
+        : t("wifiFound", { n: state.wifiDevices.length });
+  }
+  if (ipChip) {
+    ipChip.hidden = !state.wifiLocalIp;
+    ipChip.textContent = state.wifiLocalIp ? t("wifiLocalIp", { ip: state.wifiLocalIp }) : "";
+  }
+  if (pWrap && pFill) {
+    pWrap.hidden = !state.wifiScanning && state.wifiProgress === 0;
+    pFill.style.width = `${state.wifiProgress}%`;
+  }
   if (btn) {
     btn.className = `btn ${state.wifiScanning ? "btn-secondary" : "btn-emerald"} btn-block`;
     btn.innerHTML = "";
@@ -753,32 +887,35 @@ function updateWifiDom() {
     return;
   }
 
-  if (!state.wifiDevices.length) {
+  let items = [...state.wifiDevices];
+  if (state.wifiFilter === "camera") items = items.filter((d) => d.category === "camera");
+  else if (state.wifiFilter === "media") items = items.filter((d) => d.category === "media" || d.category === "speaker");
+  else if (state.wifiFilter === "lan") items = items.filter((d) => d.source === "lan" || !!d.ip);
+
+  if (!items.length) {
     list.innerHTML = `<div class="empty-box"><p>${t("wifiEmpty")}</p></div>`;
     return;
   }
 
-  // Sort cameras / streaming endpoints to top for immediate visibility
-  const sorted = [...state.wifiDevices].sort((a, b) => {
-    const score = (c) => (c === "camera" ? 3 : c === "media" ? 2 : 1);
-    return score(b.category) - score(a.category) || a.name.localeCompare(b.name);
-  });
+  const priority = { camera: 4, router: 3, media: 2, speaker: 2, apple: 1 };
+  items.sort((a, b) => (priority[b.category] || 0) - (priority[a.category] || 0) || a.name.localeCompare(b.name));
 
   list.innerHTML = "";
-  for (const d of sorted) {
+  for (const d of items) {
     const row = document.createElement("div");
     row.className = "device-row";
     const ic = document.createElement("div");
     ic.className = `dev-icon ${d.category === "camera" ? "warn" : ""}`;
     ic.append(iconEl(wifiIcon(d.category)));
 
+    const tagCls = d.category === "camera" ? "camera" : d.category === "router" ? "router" : "";
     const info = document.createElement("div");
     info.className = "dev-info";
     info.innerHTML = `
       <div class="dev-name">${escapeHtml(d.name)}</div>
       <div class="dev-sub">
-        <span class="tag ${d.category === "camera" ? "camera" : ""}">${escapeHtml(categoryLabel(d.category))}</span>
-        <span style="font-family:var(--mono);font-size:11px">${escapeHtml(d.serviceType)}</span>
+        <span class="tag ${tagCls}">${escapeHtml(categoryLabel(d.category))}</span>
+        <span style="font-family:var(--mono);font-size:10.5px">${escapeHtml(d.serviceType)}</span>
       </div>
     `;
     row.append(ic, info);
@@ -788,10 +925,14 @@ function updateWifiDom() {
 
 async function startWifiScan() {
   state.wifiDevices = [];
+  state.wifiProgress = 5;
   state.wifiScanning = true;
   updateWifiDom();
   try {
-    await sensors.startWifiScan();
+    const res = await sensors.startWifiScan();
+    if (res?.localIp) state.wifiLocalIp = res.localIp;
+    if (res?.subnet) state.wifiSubnet = res.subnet;
+    updateWifiDom();
   } catch {
     state.wifiScanning = false;
     updateWifiDom();
@@ -806,11 +947,12 @@ async function stopWifiScan() {
     // ignore
   }
   updateWifiDom();
+  recordHelpfulSession();
   void ads?.showInterstitialIfReady();
 }
 
 // ---------------------------------------------------------
-// TAB 3: MAGNETIC FIELD (EMF) OSCILLOSCOPE
+// TAB 3: MAGNETIC FIELD (EMF) OSCILLOSCOPE + PEAK HOLD
 // ---------------------------------------------------------
 function renderEmfTab() {
   const stage = $("#stage");
@@ -833,10 +975,12 @@ function renderEmfTab() {
         <div class="axis-cell"><small>Y</small><strong id="emf-y">0.0</strong></div>
         <div class="axis-cell"><small>Z</small><strong id="emf-z">0.0</strong></div>
         <div class="axis-cell"><small>${t("emfDelta")}</small><strong id="emf-delta">+0.0</strong></div>
+        <div class="axis-cell"><small>${t("emfPeak")}</small><strong id="emf-peak">0.0</strong></div>
       </div>
-      <div class="action-row">
-        <button class="btn ${state.emfRunning ? "btn-secondary" : "btn-emerald"}" id="emf-toggle-btn"></button>
-        <button class="btn btn-secondary" id="emf-zero-btn">${t("emfCalibrate")}</button>
+      <div class="action-row-3">
+        <button class="btn ${state.emfRunning ? "btn-secondary" : "btn-emerald"} btn-sm" id="emf-toggle-btn"></button>
+        <button class="btn btn-secondary btn-sm" id="emf-zero-btn">${t("emfCalibrate")}</button>
+        <button class="btn btn-secondary btn-sm" id="emf-peak-btn">${t("emfResetPeak")}</button>
       </div>
     </section>
   `;
@@ -847,12 +991,15 @@ function renderEmfTab() {
     if (state.emfRunning) void stopEmfSensor();
     else void startEmfSensor();
   };
-
   $("#emf-zero-btn").onclick = () => {
     if (state.emfCurrent.total > 0) {
       state.emfBaseline = state.emfCurrent.total;
       updateEmfDom();
     }
+  };
+  $("#emf-peak-btn").onclick = () => {
+    state.emfPeak = state.emfCurrent.total;
+    updateEmfDom();
   };
 
   stopEmfAnim = createEmfWaveCanvas($("#emf-wave-canvas"), () => ({
@@ -877,6 +1024,7 @@ function updateEmfDom() {
   $("#emf-y").textContent = y.toFixed(1);
   $("#emf-z").textContent = z.toFixed(1);
   $("#emf-delta").textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(1)}`;
+  $("#emf-peak").textContent = state.emfPeak.toFixed(1);
 
   const badge = $("#emf-badge");
   badge.className = "emf-badge";
@@ -891,13 +1039,14 @@ function updateEmfDom() {
   }
 
   const toggleBtn = $("#emf-toggle-btn");
-  toggleBtn.className = `btn ${state.emfRunning ? "btn-secondary" : "btn-emerald"}`;
+  toggleBtn.className = `btn ${state.emfRunning ? "btn-secondary" : "btn-emerald"} btn-sm`;
   toggleBtn.innerHTML = "";
   toggleBtn.append(iconEl(Magnet), document.createTextNode(state.emfRunning ? t("emfStop") : t("emfStart")));
 }
 
 async function startEmfSensor() {
   state.emfSamples = [];
+  state.emfPeak = 0;
   const res = await sensors.startMagnetometer().catch(() => ({ available: false }));
   state.emfAvailable = res?.available !== false;
   state.emfRunning = state.emfAvailable;
@@ -914,7 +1063,7 @@ async function stopEmfSensor() {
 }
 
 // ---------------------------------------------------------
-// TAB 4: OPTICAL REFLECTION HELPER (Camera + Torch)
+// TAB 4: OPTICAL CHECK (Camera + 1x/2x/3x Zoom + Pulse Torch)
 // ---------------------------------------------------------
 function renderOpticTab() {
   const stage = $("#stage");
@@ -924,8 +1073,16 @@ function renderOpticTab() {
       <p>${t("opticSubtitle")}</p>
     </div>
     <div class="optic-frame">
-      <video class="optic-video filter-${state.opticFilter}" id="optic-video" playsinline muted autoplay></video>
+      <video class="optic-video filter-${state.opticFilter}" id="optic-video" style="transform:scale(${state.opticZoom})" playsinline muted autoplay></video>
       <div class="optic-reticle" id="optic-reticle" ${state.opticRunning ? "" : "hidden"}></div>
+      <div class="zoom-bar" id="optic-zoom-bar" ${state.opticRunning ? "" : "hidden"}>
+        ${[1, 2, 3]
+          .map(
+            (z) =>
+              `<button class="zoom-pill ${state.opticZoom === z ? "active" : ""}" data-zoom="${z}">${z}×</button>`,
+          )
+          .join("")}
+      </div>
       <div class="optic-placeholder" id="optic-placeholder" ${state.opticRunning ? "hidden" : ""}></div>
     </div>
     <div class="filter-bar" id="optic-filters">
@@ -943,7 +1100,7 @@ function renderOpticTab() {
     </div>
     <div class="action-row">
       <button class="btn ${state.opticRunning ? "btn-danger" : "btn-emerald"}" id="optic-cam-btn"></button>
-      <button class="btn btn-secondary ${state.opticTorch ? "active" : ""}" id="optic-torch-btn"></button>
+      <button class="btn btn-secondary ${state.opticTorchMode === "on" ? "active" : state.opticTorchMode === "strobe" ? "amber-active" : ""}" id="optic-torch-btn"></button>
     </div>
   `;
 
@@ -958,13 +1115,14 @@ function renderOpticTab() {
   };
 
   const torchBtn = $("#optic-torch-btn");
-  torchBtn.append(iconEl(Flashlight), document.createTextNode(t("opticTorch")));
-  torchBtn.onclick = async () => {
-    const next = !state.opticTorch;
-    const res = await sensors.setTorch({ on: next, level: 0.9 }).catch(() => ({ on: false }));
-    state.opticTorch = !!res?.on;
-    torchBtn.classList.toggle("active", state.opticTorch);
-  };
+  const torchLabel =
+    state.opticTorchMode === "on"
+      ? t("opticTorchOn")
+      : state.opticTorchMode === "strobe"
+        ? t("opticTorchStrobe")
+        : t("opticTorchOff");
+  torchBtn.append(iconEl(Flashlight), document.createTextNode(torchLabel));
+  torchBtn.onclick = () => void cycleTorchMode();
 
   $("#optic-filters").onclick = (e) => {
     const btn = e.target.closest(".pill");
@@ -976,6 +1134,53 @@ function renderOpticTab() {
     const vid = $("#optic-video");
     if (vid) vid.className = `optic-video filter-${state.opticFilter}`;
   };
+
+  $("#optic-zoom-bar").onclick = (e) => {
+    const zBtn = e.target.closest(".zoom-pill");
+    if (!zBtn) return;
+    state.opticZoom = Number(zBtn.dataset.zoom) || 1;
+    for (const z of document.querySelectorAll("#optic-zoom-bar .zoom-pill")) {
+      z.classList.toggle("active", Number(z.dataset.zoom) === state.opticZoom);
+    }
+    const vid = $("#optic-video");
+    if (vid) vid.style.transform = `scale(${state.opticZoom})`;
+  };
+}
+
+async function cycleTorchMode() {
+  clearInterval(strobeTimer);
+  strobeTimer = null;
+  const order = ["off", "on", "strobe"];
+  const next = order[(order.indexOf(state.opticTorchMode) + 1) % order.length];
+  state.opticTorchMode = next;
+
+  if (next === "off") {
+    await sensors.setTorch({ on: false }).catch(() => {});
+  } else if (next === "on") {
+    const res = await sensors.setTorch({ on: true, level: 0.9 }).catch(() => ({ on: false }));
+    if (!res?.on) state.opticTorchMode = "off";
+  } else {
+    let lit = true;
+    await sensors.setTorch({ on: true, level: 1.0 }).catch(() => {});
+    strobeTimer = setInterval(() => {
+      lit = !lit;
+      void sensors.setTorch({ on: lit, level: 1.0 }).catch(() => {});
+    }, 180);
+  }
+  if (state.tab === "optic") {
+    const btn = $("#optic-torch-btn");
+    if (btn) {
+      btn.className = `btn btn-secondary ${state.opticTorchMode === "on" ? "active" : state.opticTorchMode === "strobe" ? "amber-active" : ""}`;
+      btn.innerHTML = "";
+      const lbl =
+        state.opticTorchMode === "on"
+          ? t("opticTorchOn")
+          : state.opticTorchMode === "strobe"
+            ? t("opticTorchStrobe")
+            : t("opticTorchOff");
+      btn.append(iconEl(Flashlight), document.createTextNode(lbl));
+    }
+  }
 }
 
 async function startOpticCamera() {
@@ -1002,12 +1207,14 @@ async function startOpticCamera() {
 }
 
 function stopOpticCamera() {
+  clearInterval(strobeTimer);
+  strobeTimer = null;
   if (opticStream) {
     for (const track of opticStream.getTracks()) track.stop();
     opticStream = null;
   }
-  if (state.opticTorch) {
-    state.opticTorch = false;
+  if (state.opticTorchMode !== "off") {
+    state.opticTorchMode = "off";
     void sensors.setTorch({ on: false }).catch(() => {});
   }
   state.opticRunning = false;
@@ -1016,7 +1223,93 @@ function stopOpticCamera() {
 }
 
 // ---------------------------------------------------------
-// SETTINGS MODAL
+// GUIDED ROOM CHECK SUMMARY SHEET (Real Multi-Sensor Telemetry)
+// ---------------------------------------------------------
+function openRoomAudit() {
+  const box = document.createElement("dialog");
+  box.className = "sheet";
+  box.innerHTML = `
+    <div class="sheet-grabber" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2>${t("auditTitle")}</h2>
+      <button class="icon-btn" id="aud-close" aria-label="${t("close")}">✕</button>
+    </div>
+    <p class="sheet-sub">${t("auditSubtitle")}</p>
+    <div class="audit-list">
+      <div class="audit-row"><span>${t("auditWifiRow")}</span><strong id="aud-wifi">—</strong></div>
+      <div class="audit-row"><span>${t("auditRtspRow")}</span><strong id="aud-rtsp">—</strong></div>
+      <div class="audit-row"><span>${t("auditBleRow")}</span><strong id="aud-ble">—</strong></div>
+      <div class="audit-row"><span>${t("auditEmfRow")}</span><strong id="aud-emf">—</strong></div>
+    </div>
+    <div class="action-row" style="margin-bottom:10px">
+      <button class="btn btn-emerald" id="aud-run">${t("auditRun")}</button>
+      <button class="btn btn-secondary" id="aud-optic">${t("auditOpenOptic")}</button>
+    </div>
+    <p class="legal-note">${t("auditNote")}</p>
+  `;
+
+  let auditTimer = null;
+  function refreshAudit() {
+    const wifiCount = state.wifiDevices.length;
+    const rtspCount = state.wifiDevices.filter((d) => d.category === "camera").length;
+    const bleCount = getFilteredBleDevices().filter((d) => !d.stale).length;
+    const delta = Math.abs(state.emfPeak - state.emfBaseline);
+
+    box.querySelector("#aud-wifi").textContent = String(wifiCount);
+    const rtspEl = box.querySelector("#aud-rtsp");
+    rtspEl.textContent = String(rtspCount);
+    rtspEl.className = rtspCount > 0 ? "alert" : "ok";
+
+    box.querySelector("#aud-ble").textContent = String(bleCount);
+    const emfEl = box.querySelector("#aud-emf");
+    emfEl.textContent = state.emfPeak > 0 ? `${state.emfPeak.toFixed(1)} µT (Δ${delta.toFixed(0)})` : "—";
+    emfEl.className = delta > 35 ? "alert" : "ok";
+  }
+
+  async function runQuickCheck() {
+    const btn = box.querySelector("#aud-run");
+    btn.disabled = true;
+    btn.textContent = t("auditRunning");
+    if (!state.bleScanning) void startBleScan();
+    void startWifiScan();
+    void startEmfSensor();
+    auditTimer = setInterval(refreshAudit, 350);
+    setTimeout(() => {
+      clearInterval(auditTimer);
+      auditTimer = null;
+      refreshAudit();
+      if (state.tab !== "wifi") void sensors.stopWifiScan().catch(() => {});
+      if (state.tab !== "emf") void sensors.stopMagnetometer().catch(() => {});
+      state.wifiScanning = false;
+      state.emfRunning = false;
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = t("auditRun");
+      }
+    }, 3600);
+  }
+
+  box.querySelector("#aud-run").onclick = () => void runQuickCheck();
+  box.querySelector("#aud-optic").onclick = () => {
+    box.close();
+    switchTab("optic");
+  };
+  box.querySelector("#aud-close").onclick = () => box.close();
+  box.onclose = () => {
+    clearInterval(auditTimer);
+    box.remove();
+    syncBanner();
+  };
+
+  document.body.append(box);
+  refreshAudit();
+  box.showModal();
+  syncBanner();
+  void runQuickCheck();
+}
+
+// ---------------------------------------------------------
+// SETTINGS SHEET
 // ---------------------------------------------------------
 function openSettings() {
   const box = document.createElement("dialog");
@@ -1030,6 +1323,7 @@ function openSettings() {
   })();
 
   box.innerHTML = `
+    <div class="sheet-grabber" aria-hidden="true"></div>
     <div class="sheet-head">
       <h2>${t("settingsTitle")}</h2>
       <button class="icon-btn" id="set-close" aria-label="${t("close")}">✕</button>
@@ -1120,7 +1414,7 @@ function escapeHtml(s) {
 }
 
 // ---------------------------------------------------------
-// Native Sensor Event Subscriptions
+// Native Sensor Subscriptions
 // ---------------------------------------------------------
 async function bindSensors() {
   await sensors.addListener("bleState", (info) => {
@@ -1132,26 +1426,41 @@ async function bindSensors() {
   await sensors.addListener("bleBatch", ({ devices = [] }) => {
     for (const incoming of devices) {
       const prev = state.bleMap.get(incoming.id);
-      const smoothRssi = prev ? prev.smoothRssi * 0.65 + incoming.rssi * 0.35 : incoming.rssi;
+      const smoothRssi = prev ? prev.smoothRssi * 0.64 + incoming.rssi * 0.36 : incoming.rssi;
       const proximity = rssiToProximity(smoothRssi);
       const peakRssi = prev ? Math.max(prev.peakRssi, incoming.rssi) : incoming.rssi;
       const history = prev ? [...prev.history.slice(-29), proximity] : [proximity];
-      state.bleMap.set(incoming.id, {
+      const merged = {
         ...incoming,
         name: incoming.name || prev?.name || "",
         brand: incoming.brand || prev?.brand || "",
         hint: incoming.hint || prev?.hint || "",
+        modelHint: incoming.modelHint || prev?.modelHint || "",
+        services: incoming.services?.length ? incoming.services : prev?.services || [],
         smoothRssi,
         proximity,
         peakRssi,
         history,
-      });
+      };
+      state.bleMap.set(incoming.id, merged);
+      if (savedDevices[incoming.id]) {
+        savedDevices[incoming.id].lastSeenAt = incoming.seenAt;
+        savedDevices[incoming.id].lastRssi = Math.round(smoothRssi);
+      }
     }
     updateBleListDom();
   });
 
-  await sensors.addListener("wifiStatus", ({ onWifi }) => {
+  await sensors.addListener("wifiStatus", ({ onWifi, localIp, subnet }) => {
     state.wifiOn = !!onWifi;
+    if (localIp) state.wifiLocalIp = localIp;
+    if (subnet) state.wifiSubnet = subnet;
+    updateWifiDom();
+  });
+
+  await sensors.addListener("wifiProgress", ({ progress }) => {
+    state.wifiProgress = Math.max(0, Math.min(100, Number(progress) || 0));
+    if (state.wifiProgress >= 100) state.wifiScanning = false;
     updateWifiDom();
   });
 
@@ -1165,6 +1474,7 @@ async function bindSensors() {
     if (state.emfSamples.length === 0 && sample.total > 5) {
       state.emfBaseline = sample.total;
     }
+    if (sample.total > state.emfPeak) state.emfPeak = sample.total;
     state.emfSamples.push(sample.total);
     if (state.emfSamples.length > 90) state.emfSamples.shift();
 
@@ -1188,7 +1498,6 @@ window.addEventListener("resize", () => requestAnimationFrame(syncBanner));
 
 mountShell();
 void bindSensors().then(() => {
-  // Auto-start BLE scan on launch for instant utility
   void startBleScan();
   syncBanner();
 });
