@@ -562,7 +562,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
     private var wifiScanGeneration: Int = 0
     private let genLock = NSLock()
 
-    // Calibrated World-Frame Magnetometer (CMDeviceMotion)
+    // Calibrated Rotation-Invariant Scalar Magnetometer (CMDeviceMotion)
     private let motionManager = CMMotionManager()
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
@@ -570,8 +570,11 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         q.maxConcurrentOperationCount = 1
         return q
     }()
-    private var emfBaselineWorld: (x: Double, y: Double, z: Double)?
+    private var emfRecentMags: [Double] = []
+    private var emfCalSamples: [Double] = []
+    private var emfBaselineMag: Double?
     private var emfBaselineAccRank: Int = 0
+    private var emfManualZeroUntil: TimeInterval = 0
     private var emfSmoothTotal: Double?
     private var emfSmoothAnomaly: Double?
 
@@ -1383,27 +1386,49 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         }
     }
 
-    // MARK: - Calibrated Rotation-Invariant Magnetometer (CMDeviceMotion)
+    // MARK: - Calibrated Rotation-Invariant Scalar Magnetometer (CMDeviceMotion)
+
+    private func medianValue(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let mid = sorted.count / 2
+        if sorted.count % 2 == 0 {
+            return (sorted[mid - 1] + sorted[mid]) * 0.5
+        }
+        return sorted[mid]
+    }
 
     @objc func startMagnetometer(_ call: CAPPluginCall) {
         guard motionManager.isDeviceMotionAvailable else {
             call.resolve(["available": false])
             return
         }
-        emfBaselineWorld = nil
-        emfBaselineAccRank = 0
-        emfSmoothTotal = nil
-        emfSmoothAnomaly = nil
+
+        motionManager.stopDeviceMotionUpdates()
+        motionManager.stopMagnetometerUpdates()
+
+        motionQueue.addOperation { [weak self] in
+            guard let self else { return }
+            self.emfRecentMags.removeAll(keepingCapacity: true)
+            self.emfCalSamples.removeAll(keepingCapacity: true)
+            self.emfBaselineMag = nil
+            self.emfBaselineAccRank = 0
+            self.emfManualZeroUntil = 0
+            self.emfSmoothTotal = nil
+            self.emfSmoothAnomaly = nil
+        }
 
         motionManager.showsDeviceMovementDisplay = true
-        motionManager.deviceMotionUpdateInterval = 0.065
+        motionManager.deviceMotionUpdateInterval = 0.055
 
+        // Prefer .xArbitraryCorrectedZVertical: gives Apple's hard-iron calibrated magnetometer
+        // without snapping yaw toward magnetic north whenever approaching metal.
         let avail = CMMotionManager.availableAttitudeReferenceFrames()
         let frame: CMAttitudeReferenceFrame
-        if avail.contains(.xMagneticNorthZVertical) {
-            frame = .xMagneticNorthZVertical
-        } else if avail.contains(.xArbitraryCorrectedZVertical) {
+        if avail.contains(.xArbitraryCorrectedZVertical) {
             frame = .xArbitraryCorrectedZVertical
+        } else if avail.contains(.xMagneticNorthZVertical) {
+            frame = .xMagneticNorthZVertical
         } else {
             frame = .xArbitraryZVertical
         }
@@ -1414,29 +1439,12 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
             let mx = cal.field.x
             let my = cal.field.y
             let mz = cal.field.z
+            // Pure scalar magnitude ||B|| is mathematically invariant under every 3D rotation
             let rawTotal = sqrt(mx * mx + my * my + mz * mz)
 
-            // Self-verifying transform from device frame to Earth-fixed world frame:
-            // In *ZVertical reference frames, world gravity is always (0, 0, -1).
-            // Testing R^T * g vs R * g guarantees exact orientation invariance on every iOS version.
-            let r = motion.attitude.rotationMatrix
-            let g = motion.gravity
-            let zTranspose = r.m13 * g.x + r.m23 * g.y + r.m33 * g.z
-            let zDirect    = r.m31 * g.x + r.m32 * g.y + r.m33 * g.z
-            let useTranspose = abs(zTranspose + 1.0) <= abs(zDirect + 1.0)
-
-            let wx: Double
-            let wy: Double
-            let wz: Double
-            if useTranspose {
-                wx = r.m11 * mx + r.m21 * my + r.m31 * mz
-                wy = r.m12 * mx + r.m22 * my + r.m32 * mz
-                wz = r.m13 * mx + r.m23 * my + r.m33 * mz
-            } else {
-                wx = r.m11 * mx + r.m12 * my + r.m13 * mz
-                wy = r.m21 * mx + r.m22 * my + r.m23 * mz
-                wz = r.m31 * mx + r.m32 * my + r.m33 * mz
-            }
+            let rr = motion.rotationRate
+            let rotSpeed = sqrt(rr.x * rr.x + rr.y * rr.y + rr.z * rr.z)
+            let movingFast = rotSpeed > 1.25
 
             let accStr: String
             let accRank: Int
@@ -1447,42 +1455,103 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
             default: accStr = "uncalibrated"; accRank = 0
             }
 
-            // Lock baseline world vector once calibrated field is valid, and upgrade once when calibration settles
-            if rawTotal > 5.0 && (self.emfBaselineWorld == nil || (self.emfBaselineAccRank < 2 && accRank >= 2)) {
-                self.emfBaselineWorld = (wx, wy, wz)
+            // If CoreMotion has not yet converged hard-iron calibration (rawTotal near zero)
+            if rawTotal < 1.0 {
+                self.notifyListeners("emfSample", data: [
+                    "total": 0.0,
+                    "baseline": 0.0,
+                    "anomaly": 0.0,
+                    "level": 0,
+                    "accuracy": "uncalibrated",
+                    "calibrating": true,
+                    "movingFast": movingFast
+                ])
+                return
+            }
+
+            // 5-sample sliding median rejects single-frame ADC spikes
+            self.emfRecentMags.append(rawTotal)
+            if self.emfRecentMags.count > 5 {
+                self.emfRecentMags.removeFirst(self.emfRecentMags.count - 5)
+            }
+            let medB = self.medianValue(self.emfRecentMags)
+
+            // Smooth scalar magnitude; damp heavily while actively flipping/twisting phone
+            let totAlpha = movingFast ? 0.08 : 0.34
+            let sTot = self.emfSmoothTotal.map { $0 * (1.0 - totAlpha) + medB * totAlpha } ?? medB
+            self.emfSmoothTotal = sTot
+
+            // Settle initial baseline over 8 samples (~0.45s) so startup never locks on a noisy frame
+            if self.emfBaselineMag == nil {
+                if !movingFast || self.emfCalSamples.count < 2 {
+                    self.emfCalSamples.append(medB)
+                }
+                if self.emfCalSamples.count >= 8 {
+                    self.emfBaselineMag = self.medianValue(self.emfCalSamples)
+                    self.emfBaselineAccRank = max(self.emfBaselineAccRank, accRank)
+                    self.emfCalSamples.removeAll(keepingCapacity: true)
+                } else {
+                    self.notifyListeners("emfSample", data: [
+                        "total": (sTot * 10).rounded() / 10,
+                        "baseline": (sTot * 10).rounded() / 10,
+                        "anomaly": 0.0,
+                        "level": 0,
+                        "accuracy": accStr,
+                        "calibrating": true,
+                        "movingFast": movingFast
+                    ])
+                    return
+                }
+            } else if self.emfBaselineAccRank < 2 && accRank >= 2 && !movingFast {
+                // One-time upgrade when CoreMotion finishes settling from low -> medium/high accuracy
+                self.emfBaselineMag = medB
                 self.emfBaselineAccRank = accRank
             }
 
-            let rawAnomaly: Double
-            if let base = self.emfBaselineWorld, rawTotal > 1.0 {
-                let dx = wx - base.x
-                let dy = wy - base.y
-                let dz = wz - base.z
-                let baseMag = sqrt(base.x * base.x + base.y * base.y + base.z * base.z)
-                let scalarDelta = abs(rawTotal - baseMag)
-                let vecDelta = sqrt(dx * dx + dy * dy + dz * dz)
-                // Weighted blend: strongly immune to minor gyro yaw drift & soft-iron tilt while reacting instantly to magnets
-                rawAnomaly = min(vecDelta, scalarDelta * 0.78 + vecDelta * 0.22)
-            } else {
-                rawAnomaly = 0
+            let now = Date().timeIntervalSince1970
+            var base = self.emfBaselineMag ?? sTot
+            let signedDiff = medB - base
+            let absDiff = abs(signedDiff)
+
+            // Smart ambient adaptation:
+            // 1. Track gentle room gradients (<= 9.5 uT) while steady; freeze immediately near real sources.
+            // 2. If started near a metal desk/laptop (base > 58 uT) and user moves into clean room air (25..58 uT),
+            //    smoothly recover baseline downward so empty air returns to 0 instead of falsely alerting.
+            if !movingFast && now > self.emfManualZeroUntil {
+                if absDiff <= 9.5 {
+                    base = base * 0.985 + medB * 0.015
+                    self.emfBaselineMag = base
+                } else if medB >= 25.0 && medB <= 60.0 && medB < base {
+                    base = base * 0.90 + medB * 0.10
+                    self.emfBaselineMag = base
+                }
             }
 
-            // Smooth micro-jitter while preserving crisp magnet response
-            let sTot = self.emfSmoothTotal.map { $0 * 0.74 + rawTotal * 0.26 } ?? rawTotal
-            let sAnom = self.emfSmoothAnomaly.map { $0 * 0.68 + rawAnomaly * 0.32 } ?? rawAnomaly
-            self.emfSmoothTotal = sTot
+            // Hardware residual noise-floor deadband absorbs iPhone MagSafe & soft-iron tilt variance (3-6 uT)
+            let deadband: Double = accRank >= 2 ? 6.5 : 9.0
+            let rawExcess = max(0.0, abs(sTot - base) - deadband)
+
+            let anomAlpha = movingFast ? 0.08 : (rawExcess > (self.emfSmoothAnomaly ?? 0) ? 0.36 : 0.24)
+            var sAnom = self.emfSmoothAnomaly.map { $0 * (1.0 - anomAlpha) + rawExcess * anomAlpha } ?? rawExcess
+            if sAnom < 0.5 { sAnom = 0.0 }
             self.emfSmoothAnomaly = sAnom
 
-            let heading = motion.heading >= 0 ? Int(motion.heading.rounded()) % 360 : -1
+            // Perceptual 0..100 intensity scale (12 uT -> ~31%, 32 uT -> ~63%, 80+ uT -> ~92-100%)
+            let level: Int
+            if sAnom < 1.0 {
+                level = 0
+            } else {
+                level = min(100, max(1, Int((100.0 * (1.0 - exp(-sAnom / 32.0))).rounded())))
+            }
 
             self.notifyListeners("emfSample", data: [
-                "x": (wx * 10).rounded() / 10,
-                "y": (wy * 10).rounded() / 10,
-                "z": (wz * 10).rounded() / 10,
                 "total": (sTot * 10).rounded() / 10,
+                "baseline": (base * 10).rounded() / 10,
                 "anomaly": (sAnom * 10).rounded() / 10,
+                "level": level,
                 "accuracy": accStr,
-                "heading": heading
+                "calibrating": false,
+                "movingFast": movingFast
             ])
         }
         call.resolve(["available": true])
@@ -1490,9 +1559,15 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
 
     @objc func zeroMagnetometer(_ call: CAPPluginCall) {
         motionQueue.addOperation { [weak self] in
-            self?.emfBaselineWorld = nil
-            self?.emfBaselineAccRank = 3 // keep user's manual zero
-            self?.emfSmoothAnomaly = 0
+            guard let self else {
+                call.resolve(["zeroed": true])
+                return
+            }
+            self.emfCalSamples.removeAll(keepingCapacity: true)
+            self.emfBaselineMag = nil
+            self.emfBaselineAccRank = 3 // preserve user's manual zero
+            self.emfManualZeroUntil = Date().timeIntervalSince1970 + 10.0
+            self.emfSmoothAnomaly = 0
             call.resolve(["zeroed": true])
         }
     }

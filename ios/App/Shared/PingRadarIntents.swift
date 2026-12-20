@@ -53,7 +53,7 @@ public struct OpenRoomCheckIntent: AppIntent {
 
 public struct OpenOpticCheckIntent: AppIntent {
     public static let title: LocalizedStringResource = "Optical Check"
-    public static let description = IntentDescription("Open PingRadar's high-contrast optical camera and flashlight.")
+    public static let description = IntentDescription("Spot hidden camera lens reflections with optical filters.")
     public static let openAppWhenRun: Bool = true
     public static let isDiscoverable: Bool = true
 
@@ -68,7 +68,7 @@ public struct OpenOpticCheckIntent: AppIntent {
 
 public struct OpenWifiScanIntent: AppIntent {
     public static let title: LocalizedStringResource = "Wi-Fi Scanner"
-    public static let description = IntentDescription("Scan all devices connected to your local Wi-Fi network.")
+    public static let description = IntentDescription("See all devices connected to your local Wi-Fi network.")
     public static let openAppWhenRun: Bool = true
     public static let isDiscoverable: Bool = true
 
@@ -83,7 +83,7 @@ public struct OpenWifiScanIntent: AppIntent {
 
 public struct OpenBluetoothRadarIntent: AppIntent {
     public static let title: LocalizedStringResource = "Bluetooth Radar"
-    public static let description = IntentDescription("Locate nearby earbuds, watches, trackers, and Bluetooth devices.")
+    public static let description = IntentDescription("Locate nearby earbuds, watches, and trackers.")
     public static let openAppWhenRun: Bool = true
     public static let isDiscoverable: Bool = true
 
@@ -97,8 +97,8 @@ public struct OpenBluetoothRadarIntent: AppIntent {
 }
 
 public struct OpenEmfDetectorIntent: AppIntent {
-    public static let title: LocalizedStringResource = "EMF Detector"
-    public static let description = IntentDescription("Open the tilt-stabilized magnetic field detector in PingRadar.")
+    public static let title: LocalizedStringResource = "Magnetic Scanner"
+    public static let description = IntentDescription("Detect hidden electronics and magnetic sources nearby.")
     public static let openAppWhenRun: Bool = true
     public static let isDiscoverable: Bool = true
 

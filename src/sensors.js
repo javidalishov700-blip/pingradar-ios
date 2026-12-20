@@ -192,18 +192,38 @@ function createWebPreviewSensors() {
       clearInterval(emfTimer);
       emfZeroShift = 0;
       let phase = 0;
+      let bootTicks = 0;
+      const baseAmbient = 46.4;
       emfTimer = setInterval(() => {
-        phase += 0.16;
-        // Realistic Earth field ~46.5 µT (stable!) + occasional localized anomaly pulse
-        const spike = Math.sin(phase * 0.22) > 0.72 ? 38 * Math.abs(Math.sin(phase * 1.1)) : 0;
-        const x = +(16.4 + Math.sin(phase * 0.4) * 0.7 + spike * 0.55).toFixed(1);
-        const y = +(-23.8 + Math.cos(phase * 0.35) * 0.6 + spike * 0.45).toFixed(1);
-        const z = +(36.5 + Math.sin(phase * 0.25) * 0.5 + spike * 0.65).toFixed(1);
-        const total = +Math.hypot(x, y, z).toFixed(1);
-        lastRawAnom = +(Math.max(0.2, spike + Math.abs(Math.sin(phase * 0.7)) * 1.1)).toFixed(1);
+        bootTicks++;
+        if (bootTicks <= 3) {
+          emit("emfSample", {
+            total: baseAmbient,
+            baseline: baseAmbient,
+            anomaly: 0,
+            level: 0,
+            accuracy: "high",
+            calibrating: true,
+            movingFast: false,
+          });
+          return;
+        }
+        phase += 0.14;
+        // Realistic clean room (0.0 uT) with occasional localized magnet/electronics sweep
+        const spike = Math.sin(phase * 0.24) > 0.72 ? 42 * Math.abs(Math.sin(phase * 1.15)) : 0;
+        lastRawAnom = +Math.max(0, spike).toFixed(1);
         const anomaly = +Math.max(0, lastRawAnom - emfZeroShift).toFixed(1);
-        const heading = Math.round((42 + Math.sin(phase * 0.12) * 18 + 360) % 360);
-        emit("emfSample", { x, y, z, total, anomaly, accuracy: "high", heading });
+        const total = +(baseAmbient + anomaly + Math.sin(phase * 0.5) * 0.4).toFixed(1);
+        const level = anomaly < 1 ? 0 : Math.min(100, Math.round(100 * (1 - Math.exp(-anomaly / 32))));
+        emit("emfSample", {
+          total,
+          baseline: baseAmbient,
+          anomaly,
+          level,
+          accuracy: "high",
+          calibrating: false,
+          movingFast: false,
+        });
       }, 90);
       return { available: true };
     },

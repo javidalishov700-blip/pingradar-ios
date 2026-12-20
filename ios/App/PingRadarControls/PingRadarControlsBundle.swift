@@ -41,7 +41,7 @@ struct PingRadarOpticControl: ControlWidget {
             .tint(radarEmerald)
         }
         .displayName("Optical Check")
-        .description("Launch the high-contrast optical camera & glare detector.")
+        .description("Spot hidden camera lens reflections with optical filters.")
     }
 }
 
@@ -56,7 +56,7 @@ struct PingRadarWifiControl: ControlWidget {
             .tint(radarEmerald)
         }
         .displayName("Wi-Fi Scanner")
-        .description("Scan all active devices connected to your Wi-Fi network.")
+        .description("See all phones, TVs, and cameras on your Wi-Fi.")
     }
 }
 
@@ -71,7 +71,7 @@ struct PingRadarBluetoothControl: ControlWidget {
             .tint(radarEmerald)
         }
         .displayName("Bluetooth Radar")
-        .description("Locate nearby earbuds, watches, trackers, and BLE signals.")
+        .description("Locate nearby earbuds, watches, and trackers.")
     }
 }
 
@@ -81,11 +81,11 @@ struct PingRadarEmfControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind) {
             ControlWidgetButton(action: OpenEmfDetectorIntent()) {
-                Label("EMF Detector", systemImage: "waveform.path.ecg")
+                Label("Magnetic", systemImage: "waveform.path.ecg")
             }
             .tint(radarEmerald)
         }
-        .displayName("EMF Detector")
-        .description("Measure magnetic anomalies with tilt-stabilized EMF radar.")
+        .displayName("Magnetic Scanner")
+        .description("Detect hidden electronics and magnetic sources nearby.")
     }
 }

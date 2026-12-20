@@ -33,6 +33,10 @@ import {
   ChevronRight,
   Activity,
   ExternalLink,
+  AlertTriangle,
+  CheckCircle2,
+  RotateCcw,
+  ShieldAlert,
   createElement,
 } from "lucide";
 import { t, setLang } from "./i18n";
@@ -44,7 +48,6 @@ import {
   proximityZone,
   decodeBleServices,
   decodePort,
-  formatBearing,
 } from "./sensors";
 import {
   createRadarScope,
@@ -75,8 +78,10 @@ function saveJSON(key, val) {
   }
 }
 
-// Persistent preferences & My Devices Watchlist
+// Persistent preferences, Watchlist, Known Wi-Fi & Quick Guide flag
 let savedDevices = loadJSON("pr_saved_devices", {});
+let knownWifiHosts = loadJSON("pr_known_wifi", {});
+let guideDismissed = loadJSON("pr_guide_seen", false);
 let soundEnabled = loadJSON("pr_sound", true);
 let hapticsEnabled = loadJSON("pr_haptics", true);
 
@@ -112,6 +117,7 @@ const state = {
   bleFilter: "all",
   bleQuery: "",
   wifiScanning: false,
+  wifiScanDone: false,
   wifiOn: true,
   wifiLocalIp: "",
   wifiSubnet: "",
@@ -120,13 +126,18 @@ const state = {
   wifiDevices: [],
   emfRunning: false,
   emfAvailable: true,
-  emfMode: "anomaly", // anomaly | total
-  emfCurrent: { x: 0, y: 0, z: 0, total: 0, anomaly: 0, accuracy: "high", heading: -1 },
+  emfCurrent: {
+    total: 0,
+    baseline: 46,
+    anomaly: 0,
+    level: 0,
+    accuracy: "high",
+    calibrating: false,
+    movingFast: false,
+  },
   emfBaseline: 46,
-  emfPeak: 0,
   emfAnomalyPeak: 0,
-  emfTotalSamples: [],
-  emfAnomalySamples: [],
+  emfLevelSamples: [],
   opticRunning: false,
   opticPreviewBackdrop: false,
   opticFilter: "red",
@@ -516,11 +527,51 @@ function renderTab() {
 }
 
 // ---------------------------------------------------------
-// TAB 1: BLUETOOTH RADAR (Anti-Jump In-Place Updates + Named Filter)
+// TAB 1: BLUETOOTH RADAR (Quick Guide + Tracker Alert + Clear Rows)
 // ---------------------------------------------------------
+function countNearbyTrackers() {
+  const now = Date.now();
+  let count = 0;
+  for (const d of state.bleMap.values()) {
+    if (now - d.seenAt > 20_000) continue;
+    if (inferBleCategory(d) === "tracker") count++;
+  }
+  return count;
+}
+
+function dismissQuickGuide() {
+  guideDismissed = true;
+  saveJSON("pr_guide_seen", true);
+  const card = $("#quick-guide-card");
+  if (card) card.remove();
+}
+
 function renderBleTab() {
   const stage = $("#stage");
   stage.innerHTML = `
+    ${
+      !guideDismissed
+        ? `
+      <section class="guide-card" id="quick-guide-card">
+        <div class="guide-head">
+          <strong>${t("guideTitle")}</strong>
+          <button class="icon-btn" id="guide-close-x" aria-label="${t("close")}">✕</button>
+        </div>
+        <div class="guide-grid">
+          <div class="guide-item" data-gi="ble"><span>${t("guideBle")}</span></div>
+          <div class="guide-item" data-gi="wifi"><span>${t("guideWifi")}</span></div>
+          <div class="guide-item" data-gi="emf"><span>${t("guideEmf")}</span></div>
+          <div class="guide-item" data-gi="optic"><span>${t("guideOptic")}</span></div>
+        </div>
+        <div class="guide-actions">
+          <button class="btn btn-emerald btn-sm" id="guide-start-audit"></button>
+          <button class="btn btn-secondary btn-sm" id="guide-dismiss-btn">${t("guideDismiss")}</button>
+        </div>
+      </section>
+    `
+        : ""
+    }
+
     <section class="instrument-panel">
       <div class="radar-stage">
         <canvas class="radar-canvas" id="ble-radar-canvas" aria-hidden="true"></canvas>
@@ -534,6 +585,8 @@ function renderBleTab() {
         </div>
       </div>
     </section>
+
+    <button class="alert-strip warn" id="ble-tracker-alert" hidden></button>
 
     <div class="controls-bar">
       <div class="search-wrap" id="ble-search-wrap">
@@ -556,8 +609,33 @@ function renderBleTab() {
       </div>
     </div>
 
+    <p class="list-hint" id="ble-tap-hint" hidden>${t("tapToLocate")}</p>
     <div class="device-list" id="ble-list"></div>
   `;
+
+  if (!guideDismissed) {
+    const iconMap = { ble: Bluetooth, wifi: Wifi, emf: Magnet, optic: Eye };
+    for (const [k, ic] of Object.entries(iconMap)) {
+      const cell = $(`.guide-item[data-gi="${k}"]`);
+      if (cell) cell.prepend(iconEl(ic));
+    }
+    const startBtn = $("#guide-start-audit");
+    startBtn.append(iconEl(ShieldCheck), document.createTextNode(t("guideStartCheck")));
+    startBtn.onclick = () => {
+      dismissQuickGuide();
+      ensureProFeature(t("auditTitle"), openRoomAudit);
+    };
+    $("#guide-dismiss-btn").onclick = dismissQuickGuide;
+    $("#guide-close-x").onclick = dismissQuickGuide;
+  }
+
+  $("#ble-tracker-alert").onclick = () => {
+    state.bleFilter = "trackers";
+    for (const p of document.querySelectorAll("#ble-filters .pill")) {
+      p.classList.toggle("active", p.dataset.filter === "trackers");
+    }
+    updateBleListDom(true);
+  };
 
   $("#ble-search-wrap").prepend(iconEl(Search));
   const toggleBtn = $("#ble-toggle-btn");
@@ -627,7 +705,10 @@ function buildBleRow(d) {
     toggleSavedDevice(cur);
   };
 
-  right.append(barsWrap, rssiCol, starBtn);
+  const chev = iconEl(ChevronRight);
+  chev.classList.add("row-chevron");
+
+  right.append(barsWrap, rssiCol, starBtn, chev);
   row.append(icBox, info, right);
   row.onclick = () => {
     ensureProFeature(t("trackerTitle"), () => openProximityTracker(d.id));
@@ -641,7 +722,7 @@ function patchBleRow(row, d) {
   const zone = proximityZone(d.proximity);
   const isSaved = !!savedDevices[d.id];
   const distStr = d.stale ? t("outOfRange") : estimateMeters(d.smoothRssi, d.txPower);
-  const ageStr = formatAge(d.seenAt);
+  const zoneStr = d.stale ? t("outOfRange") : t(zone.key);
 
   row.className = `device-row ${d.stale ? "stale" : ""}`;
 
@@ -649,17 +730,15 @@ function patchBleRow(row, d) {
   const iconSig = `${cat}|${isSaved ? 1 : 0}`;
   if (icBox.dataset.sig !== iconSig) {
     icBox.dataset.sig = iconSig;
-    icBox.className = `dev-icon ${isSaved ? "saved" : ""}`;
+    icBox.className = `dev-icon ${isSaved ? "saved" : cat === "tracker" ? "warn" : ""}`;
     icBox.innerHTML = "";
     icBox.append(iconEl(bleIcon(cat)));
   }
 
   row.querySelector(".dev-name").textContent = displayBleName(d);
   row.querySelector(".dev-sub").innerHTML = `
-    <span class="tag">${escapeHtml(d.brand || categoryLabel(cat))}</span>
-    <span>${escapeHtml(distStr)}</span>
-    <span>·</span>
-    <span>${escapeHtml(ageStr)}</span>
+    <span class="tag ${cat === "tracker" ? "camera" : ""}">${escapeHtml(d.brand || categoryLabel(cat))}</span>
+    <span>${escapeHtml(zoneStr)}</span>
   `;
 
   row.querySelector(".bars-wrap").innerHTML = signalBarsHtml(d.stale ? 0 : d.proximity, zone.tone);
@@ -667,7 +746,7 @@ function patchBleRow(row, d) {
   const pctCls = zone.tone === "hot" ? "" : zone.tone === "warm" ? "warm" : "cold";
   row.querySelector(".rssi-col").innerHTML = d.stale
     ? `<div class="rssi-dbm">—</div>`
-    : `<div class="rssi-pct ${pctCls}">${d.proximity}%</div><div class="rssi-dbm">${Math.round(d.smoothRssi)} dBm</div>`;
+    : `<div class="rssi-pct ${pctCls}">${d.proximity}%</div><div class="rssi-dbm">${escapeHtml(distStr)}</div>`;
 
   const starBtn = row.querySelector(".star-btn");
   starBtn.className = `star-btn ${isSaved ? "on" : ""}`;
@@ -682,6 +761,8 @@ function updateBleListDom(forceSort = false) {
   const st = $("#ble-status-text");
   const cnt = $("#ble-count-text");
   const btn = $("#ble-toggle-btn");
+  const trackerAlert = $("#ble-tracker-alert");
+  const tapHint = $("#ble-tap-hint");
 
   if (dot) dot.className = `live-dot ${state.bleScanning ? "on" : ""}`;
   if (st) st.textContent = state.bleScanning ? t("scanActive") : t("scanPaused");
@@ -691,12 +772,28 @@ function updateBleListDom(forceSort = false) {
     btn.append(iconEl(Radar), document.createTextNode(state.bleScanning ? t("scanStop") : t("scanStart")));
   }
 
+  const nearbyTrackers = countNearbyTrackers();
+  if (trackerAlert) {
+    if (nearbyTrackers > 0 && state.bleFilter !== "trackers") {
+      trackerAlert.hidden = false;
+      trackerAlert.innerHTML = "";
+      const left = document.createElement("span");
+      left.className = "alert-strip-left";
+      left.append(iconEl(AlertTriangle), Object.assign(document.createElement("span"), { textContent: t("trackerAlert", { n: nearbyTrackers }) }));
+      trackerAlert.append(left, iconEl(ChevronRight));
+    } else {
+      trackerAlert.hidden = true;
+    }
+  }
+
   if (state.bleState === "poweredOff") {
+    if (tapHint) tapHint.hidden = true;
     listEl.innerHTML = `<div class="empty-box"><h3>${t("bleOffTitle")}</h3><p>${t("bleOffBody")}</p><button class="btn btn-secondary btn-sm" id="ble-open-set">${t("openSettings")}</button></div>`;
     $("#ble-open-set").onclick = () => void sensors.openSettings();
     return;
   }
   if (state.bleState === "unauthorized") {
+    if (tapHint) tapHint.hidden = true;
     listEl.innerHTML = `<div class="empty-box"><h3>${t("bleDeniedTitle")}</h3><p>${t("bleDeniedBody")}</p><button class="btn btn-emerald btn-sm" id="ble-open-set">${t("openSettings")}</button></div>`;
     $("#ble-open-set").onclick = () => void sensors.openSettings();
     return;
@@ -704,6 +801,7 @@ function updateBleListDom(forceSort = false) {
 
   const devices = getFilteredBleDevices(forceSort);
   if (cnt) cnt.textContent = t("devicesFound", { n: devices.filter((d) => !d.stale).length });
+  if (tapHint) tapHint.hidden = devices.length === 0;
 
   if (!devices.length) {
     listEl.innerHTML = `<div class="empty-box"><p>${t("emptyBle")}</p></div>`;
@@ -779,7 +877,7 @@ async function stopBleScan() {
 }
 
 // ---------------------------------------------------------
-// PROXIMITY TRACKER SHEET (Hot/Cold Radar + Trend + RF Telemetry)
+// DEVICE FINDER SHEET (Hot/Cold Radar + Trend + Collapsible Details)
 // ---------------------------------------------------------
 function openProximityTracker(deviceId) {
   if (!state.bleScanning) void startBleScan();
@@ -819,18 +917,23 @@ function openProximityTracker(deviceId) {
       </div>
     </div>
     <div class="tracker-stats">
+      <div class="stat-tile"><small>${t("estDistance")}</small><strong id="trk-meters">—</strong></div>
       <div class="stat-tile"><small>${t("signalDbm")}</small><strong id="trk-rssi">—</strong></div>
       <div class="stat-tile"><small>${t("peakSignal")}</small><strong id="trk-peak">—</strong></div>
-      <div class="stat-tile"><small>${t("estDistance")}</small><strong id="trk-meters">—</strong></div>
     </div>
-    <div class="rf-meta-row">
-      <div class="rf-cell"><small>${t("companyIdLabel")}</small><strong id="trk-vendor">${escapeHtml(dev.companyHex || "—")}</strong></div>
-      <div class="rf-cell"><small>${t("connectableLabel")}</small><strong id="trk-mode">${dev.connectable ? t("connectableYes") : t("connectableNo")}</strong></div>
-      <div class="rf-cell"><small>${t("packetsLabel")}</small><strong id="trk-pkts">${dev.packets || 0}</strong></div>
-    </div>
-    <div class="service-chips" id="trk-services" ${decodedServices.length ? "" : "hidden"}>
-      ${decodedServices.map((s) => `<span class="tag">${escapeHtml(s)}</span>`).join("")}
-    </div>
+    <details class="tech-accordion">
+      <summary>${t("techDetails")}</summary>
+      <div class="tech-accordion-body">
+        <div class="rf-meta-row" style="margin-bottom:${decodedServices.length ? "8px" : "0"}">
+          <div class="rf-cell"><small>${t("companyIdLabel")}</small><strong id="trk-vendor">${escapeHtml(dev.companyHex || "—")}</strong></div>
+          <div class="rf-cell"><small>${t("connectableLabel")}</small><strong id="trk-mode">${dev.connectable ? t("connectableYes") : t("connectableNo")}</strong></div>
+          <div class="rf-cell"><small>${t("packetsLabel")}</small><strong id="trk-pkts">${dev.packets || 0}</strong></div>
+        </div>
+        <div class="service-chips" id="trk-services" style="margin-bottom:0" ${decodedServices.length ? "" : "hidden"}>
+          ${decodedServices.map((s) => `<span class="tag">${escapeHtml(s)}</span>`).join("")}
+        </div>
+      </div>
+    </details>
     <p class="sheet-sub" style="text-align:center">${t("trackerHint")}</p>
     <div class="action-row">
       <button class="btn btn-secondary ${soundEnabled ? "active" : ""}" id="trk-sound"></button>
@@ -984,14 +1087,34 @@ function openProximityTracker(deviceId) {
 }
 
 // ---------------------------------------------------------
-// TAB 2: DEEP LOCAL WI-FI / LAN SCANNER + HOST INSPECTOR
+// TAB 2: WI-FI DEVICES (Clear Verdict + Known/New Tagging + Device Info)
 // ---------------------------------------------------------
+function wifiHostKey(d) {
+  return d.ip || d.hostname || d.id || d.name;
+}
+
+function isKnownWifiHost(d) {
+  if (d.category === "self" || d.category === "router") return true;
+  return !!knownWifiHosts[wifiHostKey(d)];
+}
+
+function toggleKnownWifiHost(d) {
+  const key = wifiHostKey(d);
+  if (!key) return;
+  if (knownWifiHosts[key]) delete knownWifiHosts[key];
+  else knownWifiHosts[key] = { name: d.name || key, savedAt: Date.now() };
+  saveJSON("pr_known_wifi", knownWifiHosts);
+  updateWifiDom();
+}
+
 function renderWifiTab() {
   const stage = $("#stage");
   stage.innerHTML = `
-    <div class="section-head">
+    <div class="tab-head-row">
       <h2>${t("wifiTitle")}</h2>
-      <p>${t("wifiSubtitle")}</p>
+      <span class="mono-chip" id="wifi-local-ip" ${state.wifiLocalIp ? "" : "hidden"}>${
+        state.wifiLocalIp ? t("wifiLocalIp", { ip: state.wifiLocalIp }) : ""
+      }</span>
     </div>
     <section class="instrument-panel">
       <div class="net-meta-bar">
@@ -1003,9 +1126,6 @@ function renderWifiTab() {
               : t("wifiFound", { n: state.wifiDevices.length })
           }</span>
         </div>
-        <span class="mono-chip" id="wifi-local-ip" ${state.wifiLocalIp ? "" : "hidden"}>${
-          state.wifiLocalIp ? t("wifiLocalIp", { ip: state.wifiLocalIp }) : ""
-        }</span>
       </div>
       <div class="progress-track" id="wifi-progress-wrap" ${state.wifiScanning || state.wifiProgress > 0 ? "" : "hidden"}>
         <div class="progress-fill" id="wifi-progress-fill" style="width:${state.wifiProgress}%"></div>
@@ -1013,13 +1133,15 @@ function renderWifiTab() {
       <button class="btn ${state.wifiScanning ? "btn-secondary" : "btn-emerald"} btn-block" id="wifi-toggle-btn"></button>
     </section>
 
+    <button class="alert-strip" id="wifi-verdict-strip" hidden></button>
+
     <div class="controls-bar">
       <div class="filter-pills" id="wifi-filters">
         ${[
           ["all", "wifiFilterAll"],
           ["camera", "wifiFilterCam"],
           ["media", "wifiFilterMedia"],
-          ["lan", "wifiFilterLan"],
+          ["unknown", "wifiFilterUnknown"],
         ]
           .map(
             ([k, key]) =>
@@ -1037,6 +1159,17 @@ function renderWifiTab() {
   btn.onclick = () => {
     if (state.wifiScanning) void stopWifiScan();
     else ensureProFeature(t("wifiTitle"), () => void startWifiScan());
+  };
+
+  $("#wifi-verdict-strip").onclick = () => {
+    const camCount = state.wifiDevices.filter((d) => d.category === "camera").length;
+    if (camCount > 0) {
+      state.wifiFilter = "camera";
+      for (const p of document.querySelectorAll("#wifi-filters .pill")) {
+        p.classList.toggle("active", p.dataset.wf === "camera");
+      }
+      updateWifiDom();
+    }
   };
 
   $("#wifi-filters").onclick = (e) => {
@@ -1069,6 +1202,7 @@ function updateWifiDom() {
   const ipChip = $("#wifi-local-ip");
   const pWrap = $("#wifi-progress-wrap");
   const pFill = $("#wifi-progress-fill");
+  const verdict = $("#wifi-verdict-strip");
 
   if (dot) dot.className = `live-dot ${state.wifiScanning ? "on" : ""}`;
   if (cnt) {
@@ -1091,6 +1225,29 @@ function updateWifiDom() {
     btn.append(iconEl(RefreshCw), document.createTextNode(state.wifiScanning ? t("wifiScanStop") : t("wifiScanStart")));
   }
 
+  const camCount = state.wifiDevices.filter((d) => d.category === "camera").length;
+  if (verdict) {
+    if (camCount > 0) {
+      verdict.hidden = false;
+      verdict.className = "alert-strip danger";
+      verdict.innerHTML = "";
+      const left = document.createElement("span");
+      left.className = "alert-strip-left";
+      left.append(iconEl(ShieldAlert), Object.assign(document.createElement("span"), { textContent: t("wifiCamAlert", { n: camCount }) }));
+      verdict.append(left, iconEl(ChevronRight));
+    } else if (state.wifiScanDone && state.wifiDevices.length > 0 && !state.wifiScanning) {
+      verdict.hidden = false;
+      verdict.className = "alert-strip safe";
+      verdict.innerHTML = "";
+      const left = document.createElement("span");
+      left.className = "alert-strip-left";
+      left.append(iconEl(CheckCircle2), Object.assign(document.createElement("span"), { textContent: t("wifiSafeBanner") }));
+      verdict.append(left);
+    } else {
+      verdict.hidden = true;
+    }
+  }
+
   if (!state.wifiOn) {
     list.innerHTML = `<div class="empty-box"><p>${t("wifiOff")}</p></div>`;
     return;
@@ -1099,7 +1256,7 @@ function updateWifiDom() {
   let items = [...state.wifiDevices];
   if (state.wifiFilter === "camera") items = items.filter((d) => d.category === "camera");
   else if (state.wifiFilter === "media") items = items.filter((d) => d.category === "media" || d.category === "speaker");
-  else if (state.wifiFilter === "lan") items = items.filter((d) => d.source === "lan" || d.source === "local" || !!d.ip);
+  else if (state.wifiFilter === "unknown") items = items.filter((d) => !isKnownWifiHost(d));
 
   if (!items.length) {
     list.innerHTML = `<div class="empty-box"><p>${t("wifiEmpty")}</p></div>`;
@@ -1124,12 +1281,9 @@ function updateWifiDom() {
 
     const tagCls =
       d.category === "camera" ? "camera" : d.category === "router" ? "router" : d.category === "self" ? "self" : "";
-    const metaLabel =
-      d.category === "self"
-        ? [d.ip, d.banner].filter(Boolean).join(" · ")
-        : d.ip && !String(d.name || "").includes(d.ip)
-          ? `${d.ip} · ${d.serviceType}`
-          : d.serviceType;
+    const showKnownTag = d.category !== "self" && d.category !== "router";
+    const isKnown = isKnownWifiHost(d);
+    const subIp = d.ip || d.hostname || "";
 
     const info = document.createElement("div");
     info.className = "dev-info";
@@ -1137,15 +1291,14 @@ function updateWifiDom() {
       <div class="dev-name">${escapeHtml(d.name)}</div>
       <div class="dev-sub">
         <span class="tag ${tagCls}">${escapeHtml(categoryLabel(d.category))}</span>
-        <span style="font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(metaLabel)}</span>
+        ${showKnownTag ? `<span class="tag ${isKnown ? "known" : "new-dev"}">${escapeHtml(isKnown ? t("knownBadge") : t("newBadge"))}</span>` : ""}
+        ${subIp ? `<span style="font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(subIp)}</span>` : ""}
       </div>
     `;
 
     const right = document.createElement("div");
     right.className = "wifi-right";
-    if (d.category === "self") {
-      right.innerHTML = `<span class="rtt-chip dim">0 ms</span>`;
-    } else if (typeof d.rttMs === "number" && d.rttMs >= 0) {
+    if (typeof d.rttMs === "number" && d.rttMs > 0) {
       right.innerHTML = `<span class="rtt-chip">${d.rttMs} ms</span>`;
     }
     const chev = iconEl(ChevronRight);
@@ -1173,6 +1326,7 @@ function openWifiInspector(host) {
     host.ip && webPort
       ? `${webPort === 443 || webPort === 8443 ? "https" : "http"}://${host.ip}${webPort === 80 || webPort === 443 ? "" : `:${webPort}`}`
       : "";
+  const canMarkKnown = host.category !== "self" && host.category !== "router";
 
   const box = document.createElement("dialog");
   box.className = "sheet";
@@ -1182,7 +1336,7 @@ function openWifiInspector(host) {
       <h2>${escapeHtml(host.name)}</h2>
       <button class="icon-btn" id="wi-close" aria-label="${t("close")}">✕</button>
     </div>
-    <p class="sheet-sub">${escapeHtml(categoryLabel(host.category))}${host.serviceType ? ` · ${escapeHtml(host.serviceType)}` : ""}</p>
+    <p class="sheet-sub">${escapeHtml(categoryLabel(host.category))}</p>
     <div class="inspector-grid">
       <div class="inspector-cell"><small>${t("ipLabel")}</small><strong>${escapeHtml(host.ip || "—")}</strong></div>
       <div class="inspector-cell"><small>${t("hostnameLabel")}</small><strong>${escapeHtml(host.hostname || "—")}</strong></div>
@@ -1201,11 +1355,28 @@ function openWifiInspector(host) {
         : `<p class="sheet-sub" style="margin-bottom:12px">${t("noOpenPorts")}</p>`
     }
     <div class="ping-output" id="wi-ping-out" hidden></div>
+    ${canMarkKnown ? `<button class="btn btn-secondary btn-block ${isKnownWifiHost(host) ? "active" : ""}" id="wi-known-btn" style="margin-bottom:8px"></button>` : ""}
     <div class="${webUrl ? "action-row" : ""}">
       <button class="btn btn-emerald ${webUrl ? "" : "btn-block"}" id="wi-ping-btn" ${host.ip ? "" : "disabled"}></button>
       ${webUrl ? `<button class="btn btn-secondary" id="wi-web-btn"></button>` : ""}
     </div>
   `;
+
+  const knownBtn = box.querySelector("#wi-known-btn");
+  function syncKnownBtn() {
+    if (!knownBtn) return;
+    const known = isKnownWifiHost(host);
+    knownBtn.className = `btn btn-secondary btn-block ${known ? "active" : ""}`;
+    knownBtn.innerHTML = "";
+    knownBtn.append(iconEl(CheckCircle2), document.createTextNode(known ? t("unmarkKnown") : t("markKnown")));
+  }
+  if (knownBtn) {
+    syncKnownBtn();
+    knownBtn.onclick = () => {
+      toggleKnownWifiHost(host);
+      syncKnownBtn();
+    };
+  }
 
   const pingBtn = box.querySelector("#wi-ping-btn");
   pingBtn.append(iconEl(Activity), document.createTextNode(t("pingHostBtn")));
@@ -1268,6 +1439,7 @@ async function startWifiScan() {
   state.wifiDevices = [];
   state.wifiProgress = 5;
   state.wifiScanning = true;
+  state.wifiScanDone = false;
   updateWifiDom();
   try {
     const res = await sensors.startWifiScan();
@@ -1293,56 +1465,66 @@ async function stopWifiScan() {
 }
 
 // ---------------------------------------------------------
-// TAB 3: CALIBRATED ROTATION-INVARIANT MAGNETIC FIELD (EMF)
+// TAB 3: MAGNETIC SCANNER (Zero-Drift Scalar Physics + Clear 0-100% Meter)
 // ---------------------------------------------------------
 function renderEmfTab() {
   const stage = $("#stage");
   stage.innerHTML = `
-    <div class="section-head">
+    <div class="tab-head-row">
       <h2>${t("emfTitle")}</h2>
-      <p>${t("emfSubtitle")}</p>
+      <button class="icon-btn" id="emf-sound-btn" aria-label="${soundEnabled ? t("soundOn") : t("soundOff")}"></button>
     </div>
     <section class="instrument-panel">
-      <div class="emf-top-bar">
-        <div class="seg-switch" id="emf-mode-switch" role="tablist">
-          <button type="button" class="seg-btn ${state.emfMode === "anomaly" ? "active" : ""}" data-em="anomaly">${t("emfModeAnomaly")}</button>
-          <button type="button" class="seg-btn ${state.emfMode === "total" ? "active" : ""}" data-em="total">${t("emfModeTotal")}</button>
-        </div>
-        <div class="emf-chips">
-          <span class="cal-chip" id="emf-cal-chip">${t("emfCalHigh")}</span>
-          <span class="bearing-chip" id="emf-bearing" hidden>—</span>
-        </div>
-      </div>
-      <div class="emf-hero">
-        <div>
-          <span class="emf-value" id="emf-total">0.0</span>
-          <span class="emf-unit">µT</span>
+      <div class="emf-hero-clean">
+        <div class="emf-readout">
+          <span class="emf-value" id="emf-level">0%</span>
+          <span class="emf-ut-chip" id="emf-anom">+0.0 µT</span>
         </div>
         <span class="emf-badge" id="emf-badge">${t("emfAmbient")}</span>
       </div>
-      <canvas class="emf-wave" id="emf-wave-canvas"></canvas>
-      <div class="axes-grid">
-        <div class="axis-cell"><small>X</small><strong id="emf-x">0.0</strong></div>
-        <div class="axis-cell"><small>Y</small><strong id="emf-y">0.0</strong></div>
-        <div class="axis-cell"><small>Z</small><strong id="emf-z">0.0</strong></div>
-        <div class="axis-cell"><small>${t("emfDelta")}</small><strong id="emf-earth">0.0</strong></div>
-        <div class="axis-cell"><small>${t("emfPeak")}</small><strong id="emf-peak">0.0</strong></div>
+      <div class="emf-meter-track">
+        <div class="emf-meter-fill" id="emf-meter-fill"></div>
       </div>
-      <div class="action-row-3">
-        <button class="btn ${state.emfRunning ? "btn-secondary" : "btn-emerald"} btn-sm" id="emf-toggle-btn"></button>
-        <button class="btn btn-secondary btn-sm" id="emf-zero-btn">${t("emfCalibrate")}</button>
-        <button class="btn btn-secondary btn-sm" id="emf-peak-btn">${t("emfResetPeak")}</button>
+      <p class="emf-cue" id="emf-cue">${t("emfCueClean")}</p>
+      <canvas class="emf-wave" id="emf-wave-canvas"></canvas>
+      <div class="emf-stats-2">
+        <div class="emf-stat-card">
+          <small>${t("emfAmbientVal")}</small>
+          <strong id="emf-bg">46 µT</strong>
+        </div>
+        <div class="emf-stat-card">
+          <small>${t("emfPeak")}</small>
+          <strong id="emf-peak">+0.0 µT</strong>
+        </div>
+      </div>
+      <div class="action-row">
+        <button class="btn btn-secondary" id="emf-zero-btn"></button>
+        <button class="btn ${state.emfRunning ? "btn-secondary" : "btn-emerald"}" id="emf-toggle-btn"></button>
       </div>
     </section>
   `;
 
-  $("#emf-mode-switch").onclick = (e) => {
-    const b = e.target.closest(".seg-btn");
-    if (!b) return;
-    state.emfMode = b.dataset.em;
-    for (const el of document.querySelectorAll("#emf-mode-switch .seg-btn")) {
-      el.classList.toggle("active", el.dataset.em === state.emfMode);
-    }
+  function syncEmfSoundIcon() {
+    const sBtn = $("#emf-sound-btn");
+    if (!sBtn) return;
+    sBtn.innerHTML = "";
+    sBtn.append(iconEl(soundEnabled ? Volume2 : VolumeX));
+    sBtn.setAttribute("aria-label", soundEnabled ? t("soundOn") : t("soundOff"));
+  }
+  syncEmfSoundIcon();
+  $("#emf-sound-btn").onclick = () => {
+    soundEnabled = !soundEnabled;
+    saveJSON("pr_sound", soundEnabled);
+    syncEmfSoundIcon();
+  };
+
+  const zeroBtn = $("#emf-zero-btn");
+  zeroBtn.append(iconEl(RotateCcw), document.createTextNode(t("emfCalibrate")));
+  zeroBtn.onclick = async () => {
+    await sensors.zeroMagnetometer?.().catch(() => {});
+    state.emfAnomalyPeak = 0;
+    state.emfLevelSamples = [];
+    state.emfCurrent = { ...state.emfCurrent, anomaly: 0, level: 0, calibrating: true };
     updateEmfDom();
   };
 
@@ -1352,24 +1534,10 @@ function renderEmfTab() {
     if (state.emfRunning) void stopEmfSensor();
     else void startEmfSensor();
   };
-  $("#emf-zero-btn").onclick = async () => {
-    await sensors.zeroMagnetometer?.().catch(() => {});
-    if (state.emfCurrent.total > 0) state.emfBaseline = state.emfCurrent.total;
-    state.emfAnomalyPeak = 0;
-    state.emfAnomalySamples = [];
-    updateEmfDom();
-  };
-  $("#emf-peak-btn").onclick = () => {
-    state.emfAnomalyPeak = state.emfCurrent.anomaly || 0;
-    state.emfPeak = state.emfCurrent.total || 0;
-    updateEmfDom();
-  };
 
   stopEmfAnim = createEmfWaveCanvas($("#emf-wave-canvas"), () => ({
-    samples: state.emfMode === "anomaly" ? state.emfAnomalySamples : state.emfTotalSamples,
-    baseline: state.emfBaseline,
-    mode: state.emfMode,
-    latestAnomaly: state.emfCurrent.anomaly || 0,
+    samples: state.emfLevelSamples,
+    latestLevel: state.emfCurrent.level || 0,
   }));
 
   if (!state.emfRunning) void startEmfSensor();
@@ -1378,64 +1546,89 @@ function renderEmfTab() {
 
 function updateEmfDom() {
   if (state.tab !== "emf") return;
-  const tot = $("#emf-total");
-  if (!tot) return;
-  const { x = 0, y = 0, z = 0, total = 0, anomaly = 0, accuracy = "high", heading = -1 } = state.emfCurrent;
+  const lvlEl = $("#emf-level");
+  if (!lvlEl) return;
 
-  const isAnomMode = state.emfMode === "anomaly";
-  tot.textContent = (isAnomMode ? anomaly : total).toFixed(1);
-  $("#emf-x").textContent = x.toFixed(1);
-  $("#emf-y").textContent = y.toFixed(1);
-  $("#emf-z").textContent = z.toFixed(1);
-  $("#emf-earth").textContent = total.toFixed(1);
-  $("#emf-peak").textContent = (isAnomMode ? state.emfAnomalyPeak : state.emfPeak).toFixed(1);
+  const {
+    total = 0,
+    baseline = state.emfBaseline,
+    anomaly = 0,
+    level = 0,
+    accuracy = "high",
+    calibrating = false,
+  } = state.emfCurrent;
 
-  const calChip = $("#emf-cal-chip");
-  if (calChip) {
-    const low = accuracy === "uncalibrated" || accuracy === "low";
-    calChip.className = `cal-chip ${low ? "warn" : ""}`;
-    calChip.textContent = low ? t("emfCalLow") : t("emfCalHigh");
+  const uncal = accuracy === "uncalibrated" && total < 1;
+  lvlEl.textContent = calibrating || uncal ? "—" : `${level}%`;
+  $("#emf-anom").textContent = `+${anomaly.toFixed(1)} µT`;
+  $("#emf-bg").textContent = baseline > 1 ? `${Math.round(baseline)} µT` : "—";
+  $("#emf-peak").textContent = `+${state.emfAnomalyPeak.toFixed(1)} µT`;
+
+  const fill = $("#emf-meter-fill");
+  const badge = $("#emf-badge");
+  const cue = $("#emf-cue");
+
+  let tier = "clean";
+  if (level >= 62) tier = "high";
+  else if (level >= 28) tier = "elevated";
+
+  if (fill) {
+    fill.style.width = `${calibrating || uncal ? 0 : Math.max(0, Math.min(100, level))}%`;
+    fill.className = `emf-meter-fill ${tier === "clean" ? "" : tier}`;
   }
 
-  const bearEl = $("#emf-bearing");
-  if (bearEl) {
-    if (heading >= 0) {
-      bearEl.hidden = false;
-      bearEl.textContent = formatBearing(heading);
+  if (badge) {
+    badge.className = "emf-badge";
+    if (!state.emfAvailable) {
+      badge.textContent = t("emfUnavailable");
+    } else if (uncal) {
+      badge.classList.add("elevated");
+      badge.textContent = t("emfCalibrating");
+    } else if (calibrating) {
+      badge.textContent = t("emfCalibrating");
+    } else if (tier === "high") {
+      badge.classList.add("high");
+      badge.textContent = t("emfHigh");
+    } else if (tier === "elevated") {
+      badge.classList.add("elevated");
+      badge.textContent = t("emfElevated");
     } else {
-      bearEl.hidden = true;
+      badge.textContent = t("emfAmbient");
     }
   }
 
-  const badge = $("#emf-badge");
-  badge.className = "emf-badge";
-  if (anomaly >= 32) {
-    badge.classList.add("high");
-    badge.textContent = t("emfHigh");
-  } else if (anomaly >= 12) {
-    badge.classList.add("elevated");
-    badge.textContent = t("emfElevated");
-  } else {
-    badge.textContent = t("emfAmbient");
+  if (cue) {
+    cue.className = `emf-cue ${tier === "clean" ? "" : tier}`;
+    if (uncal) {
+      cue.className = "emf-cue elevated";
+      cue.textContent = t("emfMoveFigure8");
+    } else if (calibrating) {
+      cue.className = "emf-cue";
+      cue.textContent = t("emfCalibrating");
+    } else if (tier === "high") {
+      cue.textContent = t("emfCueStrong");
+    } else if (tier === "elevated") {
+      cue.textContent = t("emfCueDetected");
+    } else {
+      cue.textContent = t("emfCueClean");
+    }
   }
 
   const toggleBtn = $("#emf-toggle-btn");
-  toggleBtn.className = `btn ${state.emfRunning ? "btn-secondary" : "btn-emerald"} btn-sm`;
-  toggleBtn.innerHTML = "";
-  toggleBtn.append(iconEl(Magnet), document.createTextNode(state.emfRunning ? t("emfStop") : t("emfStart")));
+  if (toggleBtn) {
+    toggleBtn.className = `btn ${state.emfRunning ? "btn-secondary" : "btn-emerald"}`;
+    toggleBtn.innerHTML = "";
+    toggleBtn.append(iconEl(Magnet), document.createTextNode(state.emfRunning ? t("emfStop") : t("emfStart")));
+  }
 }
 
 async function startEmfSensor() {
-  state.emfTotalSamples = [];
-  state.emfAnomalySamples = [];
-  state.emfPeak = 0;
+  state.emfLevelSamples = [];
   state.emfAnomalyPeak = 0;
+  state.emfCurrent = { ...state.emfCurrent, anomaly: 0, level: 0, calibrating: true };
   const res = await sensors.startMagnetometer().catch(() => ({ available: false }));
   state.emfAvailable = res?.available !== false;
   state.emfRunning = state.emfAvailable;
-  if (!state.emfAvailable && state.tab === "emf") {
-    $("#emf-badge").textContent = t("emfUnavailable");
-  }
   updateEmfDom();
 }
 
@@ -1446,7 +1639,7 @@ async function stopEmfSensor() {
 }
 
 // ---------------------------------------------------------
-// TAB 4: ZERO-FREEZE NATIVE OPTICAL CHECK + GLINT RADAR
+// TAB 4: LENS FINDER (Clean Viewfinder + Filters + Flash)
 // ---------------------------------------------------------
 function torchLabelForMode(mode) {
   if (mode === "low") return t("opticTorchLow");
@@ -1458,9 +1651,8 @@ function torchLabelForMode(mode) {
 function renderOpticTab() {
   const stage = $("#stage");
   stage.innerHTML = `
-    <div class="section-head">
+    <div class="tab-head-row">
       <h2>${t("opticTitle")}</h2>
-      <p>${t("opticSubtitle")}</p>
     </div>
     <div class="optic-frame" id="optic-frame">
       <div class="optic-preview-backdrop filter-${state.opticFilter}" id="optic-preview-bg" ${!isNative && state.opticRunning && state.opticPreviewBackdrop ? "" : "hidden"}></div>
@@ -1502,7 +1694,7 @@ function renderOpticTab() {
   `;
 
   const ph = $("#optic-placeholder");
-  ph.append(iconEl(Eye), Object.assign(document.createElement("p"), { textContent: state.opticError || t("opticSubtitle") }));
+  ph.append(iconEl(Eye), Object.assign(document.createElement("p"), { textContent: state.opticError || t("opticPrompt") }));
   if (state.opticDenied) {
     const setBtn = document.createElement("button");
     setBtn.className = "btn btn-secondary btn-sm";
@@ -1702,7 +1894,7 @@ function stopOpticCamera() {
 }
 
 // ---------------------------------------------------------
-// GUIDED ROOM CHECK SUMMARY SHEET (Real Multi-Sensor Telemetry)
+// GUIDED ROOM CHECK SHEET (Instant Verdict + Tap-to-Inspect Rows)
 // ---------------------------------------------------------
 function openRoomAudit() {
   const box = document.createElement("dialog");
@@ -1713,49 +1905,101 @@ function openRoomAudit() {
       <h2>${t("auditTitle")}</h2>
       <button class="icon-btn" id="aud-close" aria-label="${t("close")}">✕</button>
     </div>
-    <p class="sheet-sub">${t("auditSubtitle")}</p>
+    <div class="audit-verdict" id="aud-verdict">
+      <span id="aud-verdict-text">${t("auditScanningTitle")}</span>
+    </div>
     <div class="audit-list">
-      <div class="audit-row"><span>${t("auditWifiRow")}</span><strong id="aud-wifi">—</strong></div>
-      <div class="audit-row"><span>${t("auditRtspRow")}</span><strong id="aud-rtsp">—</strong></div>
-      <div class="audit-row"><span>${t("auditBleRow")}</span><strong id="aud-ble">—</strong></div>
-      <div class="audit-row"><span>${t("auditEmfRow")}</span><strong id="aud-emf">—</strong></div>
+      <button class="audit-row clickable" id="aud-row-rtsp">
+        <span>${t("auditRtspRow")}</span>
+        <span class="audit-row-right"><strong id="aud-rtsp">—</strong></span>
+      </button>
+      <button class="audit-row clickable" id="aud-row-trackers">
+        <span>${t("auditTrackersRow")}</span>
+        <span class="audit-row-right"><strong id="aud-trackers">—</strong></span>
+      </button>
+      <button class="audit-row clickable" id="aud-row-emf">
+        <span>${t("auditEmfRow")}</span>
+        <span class="audit-row-right"><strong id="aud-emf">—</strong></span>
+      </button>
+      <button class="audit-row clickable" id="aud-row-wifi">
+        <span>${t("auditWifiRow")}</span>
+        <span class="audit-row-right"><strong id="aud-wifi">—</strong></span>
+      </button>
+      <button class="audit-row clickable" id="aud-row-ble">
+        <span>${t("auditBleRow")}</span>
+        <span class="audit-row-right"><strong id="aud-ble">—</strong></span>
+      </button>
     </div>
-    <div class="action-row" style="margin-bottom:10px">
-      <button class="btn btn-emerald" id="aud-run">${t("auditRun")}</button>
-      <button class="btn btn-secondary" id="aud-optic">${t("auditOpenOptic")}</button>
+    <p class="list-hint" style="text-align:center;margin-bottom:10px">${t("auditTapHint")}</p>
+    <div class="action-row">
+      <button class="btn btn-secondary" id="aud-run">${t("auditRun")}</button>
+      <button class="btn btn-emerald" id="aud-optic">${t("auditOpenOptic")}</button>
     </div>
-    <p class="legal-note">${t("auditNote")}</p>
   `;
 
+  for (const right of box.querySelectorAll(".audit-row-right")) {
+    const chev = iconEl(ChevronRight);
+    chev.classList.add("row-chevron");
+    right.append(chev);
+  }
+
   let auditTimer = null;
+  let scanningAudit = true;
+
   function refreshAudit() {
     const wifiCount = state.wifiDevices.length;
     const rtspCount = state.wifiDevices.filter((d) => d.category === "camera").length;
     const bleCount = getFilteredBleDevices(false).filter((d) => !d.stale).length;
+    const trackerCount = countNearbyTrackers();
     const anomPeak = state.emfAnomalyPeak;
+    const emfHigh = anomPeak >= 30;
 
     box.querySelector("#aud-wifi").textContent = String(wifiCount);
     const rtspEl = box.querySelector("#aud-rtsp");
     rtspEl.textContent = String(rtspCount);
     rtspEl.className = rtspCount > 0 ? "alert" : "ok";
 
+    const trkEl = box.querySelector("#aud-trackers");
+    trkEl.textContent = String(trackerCount);
+    trkEl.className = trackerCount > 0 ? "alert" : "ok";
+
     box.querySelector("#aud-ble").textContent = String(bleCount);
+
     const emfEl = box.querySelector("#aud-emf");
-    emfEl.textContent = state.emfTotalSamples.length > 0 ? `Δ ${anomPeak.toFixed(1)} µT` : "—";
-    emfEl.className = anomPeak >= 32 ? "alert" : "ok";
+    emfEl.textContent = state.emfLevelSamples.length > 0 ? `+${anomPeak.toFixed(1)} µT` : "—";
+    emfEl.className = emfHigh ? "alert" : "ok";
+
+    const verdictEl = box.querySelector("#aud-verdict");
+    if (verdictEl) {
+      const flagged = (rtspCount > 0 ? 1 : 0) + (trackerCount > 0 ? 1 : 0) + (emfHigh ? 1 : 0);
+      verdictEl.innerHTML = "";
+      if (scanningAudit && flagged === 0) {
+        verdictEl.className = "audit-verdict";
+        verdictEl.append(iconEl(Radar), Object.assign(document.createElement("span"), { textContent: t("auditScanningTitle") }));
+      } else if (flagged > 0) {
+        verdictEl.className = "audit-verdict warn";
+        verdictEl.append(iconEl(ShieldAlert), Object.assign(document.createElement("span"), { textContent: t("auditWarnTitle", { n: flagged }) }));
+      } else {
+        verdictEl.className = "audit-verdict safe";
+        verdictEl.append(iconEl(ShieldCheck), Object.assign(document.createElement("span"), { textContent: t("auditSafeTitle") }));
+      }
+    }
   }
 
   async function runQuickCheck() {
+    scanningAudit = true;
     const btn = box.querySelector("#aud-run");
     btn.disabled = true;
     btn.textContent = t("auditRunning");
+    refreshAudit();
     if (!state.bleScanning) void startBleScan();
     void startWifiScan();
     void startEmfSensor();
-    auditTimer = setInterval(refreshAudit, 350);
+    auditTimer = setInterval(refreshAudit, 320);
     setTimeout(() => {
       clearInterval(auditTimer);
       auditTimer = null;
+      scanningAudit = false;
       refreshAudit();
       if (state.tab !== "wifi") void sensors.stopWifiScan().catch(() => {});
       if (state.tab !== "emf") void sensors.stopMagnetometer().catch(() => {});
@@ -1768,10 +2012,37 @@ function openRoomAudit() {
     }, 3600);
   }
 
+  function goTab(target) {
+    box.close();
+    if (state.tab === target) renderTab();
+    else switchTab(target);
+  }
+
+  box.querySelector("#aud-row-rtsp").onclick = () => {
+    state.wifiFilter = "camera";
+    goTab("wifi");
+  };
+  box.querySelector("#aud-row-wifi").onclick = () => {
+    state.wifiFilter = "all";
+    goTab("wifi");
+  };
+  box.querySelector("#aud-row-trackers").onclick = () => {
+    state.bleFilter = "trackers";
+    goTab("ble");
+  };
+  box.querySelector("#aud-row-ble").onclick = () => {
+    state.bleFilter = "all";
+    goTab("ble");
+  };
+  box.querySelector("#aud-row-emf").onclick = () => {
+    goTab("emf");
+  };
   box.querySelector("#aud-run").onclick = () => void runQuickCheck();
   box.querySelector("#aud-optic").onclick = () => {
-    box.close();
-    switchTab("optic");
+    goTab("optic");
+    requestAnimationFrame(() => {
+      if (!state.opticRunning) void startOpticCamera();
+    });
   };
   box.querySelector("#aud-close").onclick = () => box.close();
   box.onclose = () => {
@@ -1830,6 +2101,7 @@ function openSettings() {
         <span>${t("hapticsDefaultLabel")}</span>
         <input type="checkbox" id="set-haptics" ${hapticsEnabled ? "checked" : ""} />
       </label>
+      <button class="btn btn-secondary btn-block" id="set-show-guide">${t("showGuideBtn")}</button>
       <button class="btn btn-secondary btn-block" id="set-clear-saved">${t("clearSavedBtn")}</button>
     </div>
     <div class="privacy-block">
@@ -1851,7 +2123,7 @@ function openSettings() {
       <span>·</span>
       <a href="https://www.apple.com/legal/internet-services/itunes/dev/stdeula/" target="_blank" rel="noopener">${t("termsLink")}</a>
       <span>·</span>
-      <span>v1.2</span>
+      <span>v1.3</span>
     </div>
   `;
 
@@ -1869,11 +2141,21 @@ function openSettings() {
     hapticsEnabled = e.target.checked;
     saveJSON("pr_haptics", hapticsEnabled);
   };
+  box.querySelector("#set-show-guide").onclick = () => {
+    guideDismissed = false;
+    saveJSON("pr_guide_seen", false);
+    box.close();
+    if (state.tab !== "ble") switchTab("ble");
+    else renderBleTab();
+  };
   box.querySelector("#set-clear-saved").onclick = () => {
     savedDevices = {};
+    knownWifiHosts = {};
     saveJSON("pr_saved_devices", savedDevices);
+    saveJSON("pr_known_wifi", knownWifiHosts);
     box.querySelector("#set-status").textContent = t("clearedSaved");
     updateBleListDom(true);
+    updateWifiDom();
   };
   box.querySelector("#ad-privacy-btn").onclick = async () => {
     box.close();
@@ -1989,7 +2271,10 @@ async function bindSensors() {
 
   await sensors.addListener("wifiProgress", ({ progress }) => {
     state.wifiProgress = Math.max(0, Math.min(100, Number(progress) || 0));
-    if (state.wifiProgress >= 100) state.wifiScanning = false;
+    if (state.wifiProgress >= 100) {
+      state.wifiScanning = false;
+      state.wifiScanDone = true;
+    }
     updateWifiDom();
   });
 
@@ -2000,32 +2285,39 @@ async function bindSensors() {
 
   await sensors.addListener("emfSample", (sample) => {
     const total = Number(sample.total) || 0;
-    const anomaly =
-      typeof sample.anomaly === "number"
-        ? sample.anomaly
-        : Math.abs(total - state.emfBaseline);
-    state.emfCurrent = {
-      x: Number(sample.x) || 0,
-      y: Number(sample.y) || 0,
-      z: Number(sample.z) || 0,
-      total,
-      anomaly,
-      accuracy: sample.accuracy || "high",
-      heading: typeof sample.heading === "number" ? sample.heading : -1,
-    };
-    if (state.emfTotalSamples.length === 0 && total > 5) {
-      state.emfBaseline = total;
-    }
-    if (total > state.emfPeak) state.emfPeak = total;
-    if (anomaly > state.emfAnomalyPeak) state.emfAnomalyPeak = anomaly;
+    const baseline = Number(sample.baseline) || state.emfBaseline;
+    const anomaly = Math.max(0, Number(sample.anomaly) || 0);
+    const calibrating = !!sample.calibrating;
+    const movingFast = !!sample.movingFast;
+    const level =
+      typeof sample.level === "number"
+        ? Math.max(0, Math.min(100, Math.round(sample.level)))
+        : anomaly < 1
+          ? 0
+          : Math.min(100, Math.round(100 * (1 - Math.exp(-anomaly / 32))));
 
-    state.emfTotalSamples.push(total);
-    state.emfAnomalySamples.push(anomaly);
-    if (state.emfTotalSamples.length > 90) state.emfTotalSamples.shift();
-    if (state.emfAnomalySamples.length > 90) state.emfAnomalySamples.shift();
+    if (baseline > 5) state.emfBaseline = baseline;
+    state.emfCurrent = {
+      total,
+      baseline,
+      anomaly,
+      level,
+      accuracy: sample.accuracy || "high",
+      calibrating,
+      movingFast,
+    };
+
+    if (!calibrating && !movingFast && anomaly > state.emfAnomalyPeak) {
+      state.emfAnomalyPeak = anomaly;
+    }
+
+    if (!calibrating) {
+      state.emfLevelSamples.push(level);
+      if (state.emfLevelSamples.length > 90) state.emfLevelSamples.shift();
+    }
 
     const now = Date.now();
-    if (anomaly >= 32 && now - lastEmfTickAt > 420) {
+    if (!calibrating && !movingFast && level >= 62 && now - lastEmfTickAt > 420) {
       lastEmfTickAt = now;
       if (soundEnabled) playSpikeTick();
       if (hapticsEnabled) void sensors.pulseHaptic({ style: "medium" }).catch(() => {});
