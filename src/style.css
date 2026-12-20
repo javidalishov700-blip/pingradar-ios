@@ -118,6 +118,13 @@ body {
   border-radius: 5px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+@media (max-width: 430px) {
+  .preview-tag {
+    display: none;
+  }
 }
 
 .top-actions {
@@ -745,17 +752,36 @@ body {
   padding: 0 10px;
 }
 
+/* Native Zero-Freeze Camera Transparency Cutout */
+html.optic-live,
+html.optic-live body,
+html.optic-live #app,
+html.optic-live .stage {
+  background: transparent !important;
+}
+
+html.optic-live .topbar,
+html.optic-live .bottom-nav {
+  background: #0b0f14;
+}
+
+html.optic-live .optic-frame {
+  background: transparent !important;
+  border-color: rgba(255, 255, 255, 0.20);
+}
+
 /* Optical Viewfinder */
 .optic-frame {
   position: relative;
   width: 100%;
   aspect-ratio: 3 / 4;
-  max-height: 390px;
+  max-height: 365px;
   border-radius: var(--radius);
   overflow: hidden;
   background: #06090d;
   border: 1px solid var(--line);
   margin-bottom: 10px;
+  touch-action: manipulation;
 }
 
 .optic-video {
@@ -778,6 +804,140 @@ body {
   filter: sepia(1) hue-rotate(68deg) saturate(3.2) contrast(1.4) brightness(1.05);
 }
 
+.optic-video.filter-thermal {
+  filter: contrast(1.75) saturate(2.5) hue-rotate(175deg) brightness(0.98);
+}
+
+.optic-preview-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 61% 37%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 210, 140, 0.35) 2.2%, transparent 9%),
+    radial-gradient(ellipse at 50% 44%, #1d2734 0%, #0a0f16 62%, #05070b 100%);
+}
+
+.optic-preview-backdrop.filter-red {
+  background:
+    radial-gradient(circle at 61% 37%, rgba(255, 240, 240, 0.95) 0%, rgba(255, 70, 70, 0.45) 2.5%, transparent 10%),
+    radial-gradient(ellipse at 50% 44%, #3c0c10 0%, #190507 62%, #090203 100%);
+}
+
+.optic-preview-backdrop.filter-mono {
+  background:
+    radial-gradient(circle at 61% 37%, rgba(255, 255, 255, 0.98) 0%, rgba(210, 210, 210, 0.35) 2.2%, transparent 9%),
+    radial-gradient(ellipse at 50% 44%, #25282c 0%, #0e1013 62%, #050607 100%);
+}
+
+.optic-preview-backdrop.filter-green {
+  background:
+    radial-gradient(circle at 61% 37%, rgba(235, 255, 244, 0.95) 0%, rgba(16, 217, 139, 0.45) 2.5%, transparent 10%),
+    radial-gradient(ellipse at 50% 44%, #093522 0%, #04180f 62%, #020a06 100%);
+}
+
+.optic-preview-backdrop.filter-thermal {
+  background:
+    radial-gradient(circle at 61% 37%, rgba(255, 244, 170, 0.98) 0%, rgba(255, 166, 35, 0.52) 3%, transparent 12%),
+    radial-gradient(ellipse at 50% 44%, #1a2468 0%, #0d1340 62%, #060922 100%);
+}
+
+.optic-hud-top {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.glint-pill,
+.focus-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(11, 15, 20, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.glint-pill.alert {
+  background: rgba(255, 77, 79, 0.24);
+  border-color: rgba(255, 77, 79, 0.58);
+  color: #ffb3b4;
+}
+
+.glint-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+@keyframes glintPulse {
+  0%, 100% { transform: translate(-50%, -50%) scale(1); opacity: 0.96; }
+  50% { transform: translate(-50%, -50%) scale(1.09); opacity: 1; }
+}
+
+.glint-box {
+  position: absolute;
+  width: 38px;
+  height: 38px;
+  transform: translate(-50%, -50%);
+  animation: glintPulse 0.9s ease-in-out infinite;
+  background:
+    linear-gradient(to right, #10d98b 2px, transparent 2px) 0 0 / 10px 10px no-repeat,
+    linear-gradient(to bottom, #10d98b 2px, transparent 2px) 0 0 / 10px 10px no-repeat,
+    linear-gradient(to left, #10d98b 2px, transparent 2px) 100% 0 / 10px 10px no-repeat,
+    linear-gradient(to bottom, #10d98b 2px, transparent 2px) 100% 0 / 10px 10px no-repeat,
+    linear-gradient(to right, #10d98b 2px, transparent 2px) 0 100% / 10px 10px no-repeat,
+    linear-gradient(to top, #10d98b 2px, transparent 2px) 0 100% / 10px 10px no-repeat,
+    linear-gradient(to left, #10d98b 2px, transparent 2px) 100% 100% / 10px 10px no-repeat,
+    linear-gradient(to top, #10d98b 2px, transparent 2px) 100% 100% / 10px 10px no-repeat;
+}
+
+.glint-box span {
+  position: absolute;
+  top: -17px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(11, 15, 20, 0.86);
+  color: #10d98b;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+@keyframes focusPop {
+  0% { transform: translate(-50%, -50%) scale(1.35); opacity: 0.95; }
+  75% { transform: translate(-50%, -50%) scale(1); opacity: 0.9; }
+  100% { transform: translate(-50%, -50%) scale(0.95); opacity: 0; }
+}
+
+.focus-ring {
+  position: absolute;
+  width: 52px;
+  height: 52px;
+  border-radius: 10px;
+  border: 1.5px solid var(--amber);
+  pointer-events: none;
+  z-index: 5;
+  animation: focusPop 0.72s ease-out forwards;
+}
+
 .optic-reticle {
   position: absolute;
   inset: 0;
@@ -785,14 +945,15 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+  z-index: 2;
 }
 
 .optic-reticle::before {
   content: "";
-  width: 104px;
-  height: 104px;
+  width: 96px;
+  height: 96px;
   border-radius: 50%;
-  border: 1.5px solid rgba(255, 255, 255, 0.45);
+  border: 1.25px solid rgba(255, 255, 255, 0.36);
 }
 
 .optic-reticle::after {
@@ -810,17 +971,19 @@ body {
   left: 50%;
   transform: translateX(-50%);
   display: inline-flex;
-  gap: 4px;
+  gap: 3px;
   padding: 4px;
   border-radius: 999px;
-  background: rgba(11, 15, 20, 0.78);
+  background: rgba(11, 15, 20, 0.82);
   backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  z-index: 5;
 }
 
 .zoom-pill {
   height: 26px;
-  min-width: 36px;
+  min-width: 34px;
   padding: 0 8px;
   border-radius: 999px;
   border: none;
@@ -859,9 +1022,17 @@ body {
 
 .filter-bar {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 5px;
   margin-bottom: 10px;
+}
+
+.filter-bar .pill {
+  padding: 0 4px;
+  font-size: 11.5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Bottom Tab Bar */
@@ -1337,3 +1508,278 @@ dialog.sheet::backdrop {
   color: var(--ink-2);
   line-height: 1.48;
 }
+
+/* BLE Proximity Trend & RF Telemetry */
+.tracker-meta-line {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.trend-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  border: 1px solid var(--line);
+}
+
+.trend-pill.closer {
+  background: var(--emerald-dim);
+  color: var(--emerald);
+  border-color: rgba(16, 217, 139, 0.28);
+}
+
+.trend-pill.farther {
+  background: var(--amber-dim);
+  color: var(--amber);
+  border-color: rgba(245, 166, 35, 0.28);
+}
+
+.rf-meta-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.rf-cell {
+  background: #0c1118;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 6px 8px;
+  text-align: center;
+}
+
+.rf-cell small {
+  display: block;
+  font-size: 9.5px;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.rf-cell strong {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+/* Wi-Fi Latency & Host Inspector Sheet */
+.tag.self {
+  background: rgba(78, 168, 222, 0.16);
+  color: var(--sky);
+}
+
+.wifi-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rtt-chip {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--emerald);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+.rtt-chip.dim {
+  color: var(--ink-3);
+}
+
+.row-chevron {
+  color: var(--ink-3);
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.inspector-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+
+.inspector-cell {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 9px 10px;
+  min-width: 0;
+}
+
+.inspector-cell small {
+  display: block;
+  font-size: 10px;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-bottom: 2px;
+}
+
+.inspector-cell strong {
+  display: block;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inspector-section-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 0 0 7px;
+}
+
+.port-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.port-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.port-chip code {
+  font-family: var(--mono);
+  font-weight: 700;
+  color: var(--emerald);
+}
+
+.port-chip.camera {
+  background: var(--red-dim);
+  border-color: rgba(255, 77, 79, 0.34);
+}
+
+.port-chip.camera code {
+  color: #ff8587;
+}
+
+.port-chip.warn {
+  background: var(--amber-dim);
+  border-color: rgba(245, 166, 35, 0.32);
+}
+
+.port-chip.warn code {
+  color: var(--amber);
+}
+
+.ping-output {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--emerald);
+  background: #0b1118;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 9px 11px;
+  margin-bottom: 12px;
+  text-align: center;
+}
+
+.ping-output.err {
+  color: var(--amber);
+}
+
+/* EMF Calibration Bar & Segmented Mode Switch */
+.emf-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 11px;
+}
+
+.seg-switch {
+  display: inline-flex;
+  background: #0a0f15;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.seg-btn.active {
+  background: var(--surface-2);
+  color: var(--ink);
+  box-shadow: var(--specular);
+}
+
+.emf-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cal-chip,
+.bearing-chip {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.cal-chip {
+  background: var(--emerald-dim);
+  color: var(--emerald);
+}
+
+.cal-chip.warn {
+  background: var(--amber-dim);
+  color: var(--amber);
+}
+
+.bearing-chip {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+

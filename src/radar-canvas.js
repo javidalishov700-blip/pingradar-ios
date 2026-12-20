@@ -247,42 +247,64 @@ export function createEmfWaveCanvas(canvas, getState) {
   function draw() {
     raf = requestAnimationFrame(draw);
     const { ctx, w, h } = fitCanvas(canvas);
-    const { samples, baseline } = getState();
+    const { samples, baseline, mode = "anomaly", latestAnomaly = 0 } = getState();
     ctx.clearRect(0, 0, w, h);
 
-    // Horizontal reference guides (50, 100, 150 µT)
-    const maxVal = 160;
-    for (const ref of [40, 80, 120]) {
-      const y = h - (ref / maxVal) * (h - 14) - 7;
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.strokeStyle = "rgba(138,153,173,0.12)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    }
+    const isAnomaly = mode === "anomaly";
+    const maxVal = isAnomaly ? 85 : 160;
+    const padY = 8;
+    const plotH = h - padY * 2;
 
-    // Baseline guide
-    if (baseline > 0) {
-      const by = h - (Math.min(maxVal, baseline) / maxVal) * (h - 14) - 7;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(0, by);
-      ctx.lineTo(w, by);
-      ctx.strokeStyle = "rgba(16,217,139,0.35)";
-      ctx.stroke();
+    if (isAnomaly) {
+      // Threshold guides: 12 µT (elevated) and 32 µT (strong source)
+      const guides = [
+        { val: 12, color: "rgba(245,166,35,0.24)", dash: [4, 4] },
+        { val: 32, color: "rgba(255,77,79,0.28)", dash: [4, 4] },
+        { val: 60, color: "rgba(138,153,173,0.11)", dash: [] },
+      ];
+      for (const g of guides) {
+        const y = h - (g.val / maxVal) * plotH - padY;
+        ctx.setLineDash(g.dash);
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.strokeStyle = g.color;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
       ctx.setLineDash([]);
+    } else {
+      for (const ref of [40, 80, 120]) {
+        const y = h - (ref / maxVal) * plotH - padY;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.strokeStyle = "rgba(138,153,173,0.12)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      if (baseline > 0) {
+        const by = h - (Math.min(maxVal, baseline) / maxVal) * plotH - padY;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, by);
+        ctx.lineTo(w, by);
+        ctx.strokeStyle = "rgba(16,217,139,0.38)";
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     }
 
     if (!samples.length) return;
     const latest = samples[samples.length - 1];
-    const delta = Math.abs(latest - baseline);
-    const stroke = delta > 35 ? "#FF4D4F" : delta > 15 ? "#F5A623" : "#10D98B";
+    const severity = isAnomaly ? latest : Math.max(latestAnomaly, Math.abs(latest - baseline));
+    const stroke = severity >= 32 ? "#FF4D4F" : severity >= 12 ? "#F5A623" : "#10D98B";
 
     ctx.beginPath();
     samples.forEach((v, i) => {
       const x = (i / Math.max(1, samples.length - 1)) * w;
-      const y = h - (Math.min(maxVal, v) / maxVal) * (h - 14) - 7;
+      const clamped = Math.max(0, Math.min(maxVal, v));
+      const y = h - (clamped / maxVal) * plotH - padY;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
@@ -295,7 +317,14 @@ export function createEmfWaveCanvas(canvas, getState) {
     ctx.lineTo(0, h);
     ctx.closePath();
     const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, delta > 35 ? "rgba(255,77,79,0.22)" : delta > 15 ? "rgba(245,166,35,0.20)" : "rgba(16,217,139,0.20)");
+    grad.addColorStop(
+      0,
+      severity >= 32
+        ? "rgba(255,77,79,0.22)"
+        : severity >= 12
+          ? "rgba(245,166,35,0.20)"
+          : "rgba(16,217,139,0.20)",
+    );
     grad.addColorStop(1, "rgba(11,15,20,0)");
     ctx.fillStyle = grad;
     ctx.fill();

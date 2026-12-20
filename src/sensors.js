@@ -30,6 +30,48 @@ export function decodeBleServices(uuids = []) {
   return names;
 }
 
+// Human-readable TCP/LAN port decoder for Host Inspector
+export const PORT_LABELS = {
+  554: { label: "RTSP Video", risk: "camera" },
+  8554: { label: "Alt RTSP", risk: "camera" },
+  37777: { label: "Dahua Cam / NVR", risk: "camera" },
+  8899: { label: "ONVIF Camera", risk: "camera" },
+  8000: { label: "Hikvision / HTTP", risk: "warn" },
+  62078: { label: "Apple iOS Sync", risk: "normal" },
+  7000: { label: "AirPlay", risk: "normal" },
+  5000: { label: "NAS / AirPlay", risk: "normal" },
+  8008: { label: "Chromecast", risk: "normal" },
+  8009: { label: "Cast TLS", risk: "normal" },
+  80: { label: "HTTP Web", risk: "normal" },
+  443: { label: "HTTPS Web", risk: "normal" },
+  8080: { label: "Alt HTTP Panel", risk: "normal" },
+  8443: { label: "Alt HTTPS Panel", risk: "normal" },
+  9100: { label: "RAW Printer", risk: "normal" },
+  631: { label: "IPP / AirPrint", risk: "normal" },
+  445: { label: "SMB File Share", risk: "normal" },
+  5357: { label: "Windows WSD", risk: "normal" },
+  135: { label: "Windows RPC", risk: "normal" },
+  22: { label: "SSH Remote", risk: "warn" },
+  53: { label: "DNS / Router", risk: "normal" },
+  5555: { label: "Android ADB", risk: "warn" },
+  6668: { label: "Tuya Smart IoT", risk: "normal" },
+  1400: { label: "Sonos Audio", risk: "normal" },
+};
+
+export function decodePort(port) {
+  const p = Number(port);
+  return PORT_LABELS[p] || { label: `TCP ${p}`, risk: "normal" };
+}
+
+export function formatBearing(deg) {
+  const n = Number(deg);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+  const idx = Math.round((((n % 360) + 360) % 360) / 45) % 8;
+  const padded = String(Math.round(((n % 360) + 360) % 360)).padStart(3, "0");
+  return `${dirs[idx]} ${padded}°`;
+}
+
 // On iOS, ALL readings come strictly from real native hardware APIs.
 // In desktop browsers, a realistic simulator supports interactive preview & QA.
 function createWebPreviewSensors() {
@@ -37,26 +79,32 @@ function createWebPreviewSensors() {
   let bleTimer = null;
   let wifiTimer = null;
   let emfTimer = null;
+  let opticGlintTimer = null;
   let tick = 0;
+  let emfZeroShift = 0;
+  let lastRawAnom = 0;
 
   const mockBle = [
-    { id: "BLE-AIRPODS-01", name: "AirPods Pro", brand: "Apple", hint: "audio", modelHint: "AirPods / Beats", rssi: -49, txPower: -58, connectable: true, services: ["180F", "180A"] },
-    { id: "BLE-WATCH-02", name: "Apple Watch S10", brand: "Apple", hint: "watch", modelHint: "Apple Device", rssi: -62, connectable: true, services: ["180D", "180F"] },
-    { id: "BLE-TILE-03", name: "Keys Tracker", brand: "Tile", hint: "tracker", modelHint: "Tile Tracker", rssi: -69, connectable: false, services: ["FEED"] },
-    { id: "BLE-SONY-04", name: "WH-1000XM5", brand: "Sony", hint: "audio", modelHint: "Sony Audio", rssi: -76, connectable: true, services: ["180F"] },
-    { id: "BLE-AIRTAG-05", name: "", brand: "Apple", hint: "tracker", modelHint: "Find My / AirTag", rssi: -59, connectable: false, services: [] },
-    { id: "BLE-GARMIN-06", name: "Forerunner 265", brand: "Garmin", hint: "watch", modelHint: "Garmin Watch", rssi: -84, connectable: true, services: ["180D"] },
-    { id: "BLE-MAC-07", name: "MacBook Pro", brand: "Apple", hint: "device", modelHint: "Apple Device", rssi: -55, connectable: true, services: [] },
+    { id: "BLE-AIRPODS-01", name: "AirPods Pro", brand: "Apple", hint: "audio", modelHint: "AirPods / Beats", companyHex: "0x004C", rssi: -47, txPower: -58, connectable: true, services: ["180F", "180A"], packets: 12 },
+    { id: "BLE-WATCH-02", name: "Apple Watch S10", brand: "Apple", hint: "watch", modelHint: "Apple Device", companyHex: "0x004C", rssi: -61, connectable: true, services: ["180D", "180F"], packets: 9 },
+    { id: "BLE-TILE-03", name: "Keys Tracker", brand: "Tile", hint: "tracker", modelHint: "Tile Tracker", companyHex: "0x02D5", rssi: -68, connectable: false, services: ["FEED"], packets: 14 },
+    { id: "BLE-SONY-04", name: "WH-1000XM5", brand: "Sony", hint: "audio", modelHint: "Sony Audio", companyHex: "0x012D", rssi: -75, connectable: true, services: ["180F"], packets: 6 },
+    { id: "BLE-AIRTAG-05", name: "", brand: "Apple", hint: "tracker", modelHint: "Find My / AirTag", companyHex: "0x004C", rssi: -58, connectable: false, services: [], packets: 19 },
+    { id: "BLE-GARMIN-06", name: "Forerunner 265", brand: "Garmin", hint: "watch", modelHint: "Garmin Watch", companyHex: "0x0087", rssi: -83, connectable: true, services: ["180D"], packets: 4 },
+    { id: "BLE-MAC-07", name: "MacBook Pro", brand: "Apple", hint: "device", modelHint: "Apple Device", companyHex: "0x004C", rssi: -54, connectable: true, services: [], packets: 11 },
+    { id: "BLE-ANON-08", name: "", brand: "", hint: "device", modelHint: "", companyHex: "0x0059", rssi: -88, connectable: false, services: [], packets: 3 },
   ];
 
   const mockWifi = [
-    { id: "lan|192.168.1.1", name: "Wi-Fi Router (192.168.1.1)", ip: "192.168.1.1", serviceType: ":80 :443", ports: [80, 443], category: "router", source: "lan" },
-    { id: "lan|192.168.1.24", name: "RTSP Stream (192.168.1.24)", ip: "192.168.1.24", serviceType: ":554 :80", ports: [80, 554], category: "camera", source: "lan" },
-    { id: "mdns|Living Room TV|_airplay._tcp", name: "Living Room Apple TV", ip: "", serviceType: "_airplay._tcp", ports: [], category: "media", source: "bonjour" },
-    { id: "lan|192.168.1.18", name: "iPhone / iPad (192.168.1.18)", ip: "192.168.1.18", serviceType: ":62078", ports: [62078], category: "apple", source: "lan" },
-    { id: "mdns|Studio HomePod|_raop._tcp", name: "Studio HomePod Mini", ip: "", serviceType: "_raop._tcp", ports: [], category: "speaker", source: "bonjour" },
-    { id: "lan|192.168.1.51", name: "Network Printer (192.168.1.51)", ip: "192.168.1.51", serviceType: ":9100 :80", ports: [80, 9100], category: "printer", source: "lan" },
-    { id: "mdns|Hue Bridge|_hap._tcp", name: "Philips Hue Bridge", ip: "", serviceType: "_hap._tcp", ports: [], category: "smart", source: "bonjour" },
+    { id: "lan|192.168.1.42", name: "iPhone 16 Pro", ip: "192.168.1.42", hostname: "iPhone 16 Pro", banner: "iOS 18.4", serviceType: "This Device", ports: [], rttMs: 0, category: "self", source: "local" },
+    { id: "lan|192.168.1.1", name: "Wi-Fi Router (192.168.1.1)", ip: "192.168.1.1", hostname: "router.asus", banner: "ASUSWRT-Merlin", serviceType: ":53 :80 :443", ports: [53, 80, 443], rttMs: 2, category: "router", source: "lan" },
+    { id: "lan|192.168.1.24", name: "Hallway Cam", ip: "192.168.1.24", hostname: "ipcam-hall", banner: "Hikvision-Webs", serviceType: "_rtsp._tcp · :80 :554 :8000", ports: [80, 554, 8000], rttMs: 6, category: "camera", source: "lan" },
+    { id: "lan|192.168.1.15", name: "Living Room Apple TV", ip: "192.168.1.15", hostname: "Apple-TV", banner: "AirTunes/770.8", serviceType: "_airplay._tcp · :5000 :7000", ports: [5000, 7000], rttMs: 4, category: "media", source: "lan" },
+    { id: "lan|192.168.1.33", name: "WORKSTATION-PRO", ip: "192.168.1.33", hostname: "WORKSTATION-PRO", banner: "", serviceType: ":445 :5357", ports: [445, 5357], rttMs: 3, category: "computer", source: "lan" },
+    { id: "lan|192.168.1.18", name: "iPhone / iPad (192.168.1.18)", ip: "192.168.1.18", hostname: "", banner: "", serviceType: ":62078", ports: [62078], rttMs: 11, category: "apple", source: "lan" },
+    { id: "lan|192.168.1.29", name: "Studio HomePod Mini", ip: "192.168.1.29", hostname: "HomePod-Studio", banner: "", serviceType: "_raop._tcp · :7000", ports: [7000], rttMs: 5, category: "speaker", source: "lan" },
+    { id: "lan|192.168.1.51", name: "HP LaserJet M404", ip: "192.168.1.51", hostname: "NPI44B2A1", banner: "HP-ChaiSOE/1.0", serviceType: "_ipp._tcp · :80 :631 :9100", ports: [80, 631, 9100], rttMs: 8, category: "printer", source: "lan" },
+    { id: "lan|192.168.1.60", name: "Philips Hue Bridge", ip: "192.168.1.60", hostname: "Philips-hue", banner: "nginx", serviceType: "_hap._tcp · :80 :443", ports: [80, 443], rttMs: 4, category: "smart", source: "lan" },
   ];
 
   function emit(name, data) {
@@ -79,8 +127,13 @@ function createWebPreviewSensors() {
         tick++;
         const now = Date.now();
         const devices = mockBle.map((d, idx) => {
-          const wave = Math.round(Math.sin(tick * 0.25 + idx * 1.3) * 8 + (Math.random() - 0.5) * 3);
-          return { ...d, rssi: Math.max(-99, Math.min(-35, d.rssi + wave)), seenAt: now };
+          const wave = Math.round(Math.sin(tick * 0.28 + idx * 1.3) * 8 + (Math.random() - 0.5) * 2);
+          return {
+            ...d,
+            packets: d.packets + tick * 2,
+            rssi: Math.max(-99, Math.min(-35, d.rssi + wave)),
+            seenAt: now,
+          };
         });
         emit("bleBatch", { devices });
       };
@@ -100,8 +153,8 @@ function createWebPreviewSensors() {
       let step = 0;
       const push = () => {
         step++;
-        const pct = Math.min(100, step * 15);
-        const count = Math.min(mockWifi.length, Math.max(2, step));
+        const pct = Math.min(100, step * 14);
+        const count = Math.min(mockWifi.length, Math.max(2, step + 1));
         const now = Date.now();
         emit("wifiProgress", { progress: pct });
         emit("wifiDevices", {
@@ -113,7 +166,7 @@ function createWebPreviewSensors() {
         }
       };
       push();
-      wifiTimer = setInterval(push, 260);
+      wifiTimer = setInterval(push, 220);
       return { scanning: true, localIp: "192.168.1.42", subnet: "192.168.1.0/24" };
     },
     async stopWifiScan() {
@@ -121,27 +174,79 @@ function createWebPreviewSensors() {
       wifiTimer = null;
       return { scanning: false };
     },
+    async pingHost({ ip }) {
+      await new Promise((r) => setTimeout(r, 380));
+      const base = ip === "192.168.1.1" ? 2 : 5;
+      const samples = [base, base + 1, base, base + 2];
+      return {
+        ip,
+        sent: 4,
+        received: 4,
+        samples,
+        minMs: Math.min(...samples),
+        avgMs: Math.round(samples.reduce((a, b) => a + b, 0) / samples.length),
+        maxMs: Math.max(...samples),
+      };
+    },
     async startMagnetometer() {
       clearInterval(emfTimer);
+      emfZeroShift = 0;
       let phase = 0;
       emfTimer = setInterval(() => {
-        phase += 0.18;
-        const spike = Math.sin(phase * 0.25) > 0.78 ? 46 * Math.abs(Math.sin(phase * 1.4)) : 0;
-        const x = +(18 + Math.sin(phase) * 3.1 + spike * 0.55).toFixed(1);
-        const y = +(-26 + Math.cos(phase * 0.8) * 2.7 + spike * 0.45).toFixed(1);
-        const z = +(32 + Math.sin(phase * 0.5) * 2.0 + spike * 0.55).toFixed(1);
+        phase += 0.16;
+        // Realistic Earth field ~46.5 µT (stable!) + occasional localized anomaly pulse
+        const spike = Math.sin(phase * 0.22) > 0.72 ? 38 * Math.abs(Math.sin(phase * 1.1)) : 0;
+        const x = +(16.4 + Math.sin(phase * 0.4) * 0.7 + spike * 0.55).toFixed(1);
+        const y = +(-23.8 + Math.cos(phase * 0.35) * 0.6 + spike * 0.45).toFixed(1);
+        const z = +(36.5 + Math.sin(phase * 0.25) * 0.5 + spike * 0.65).toFixed(1);
         const total = +Math.hypot(x, y, z).toFixed(1);
-        emit("emfSample", { x, y, z, total });
+        lastRawAnom = +(Math.max(0.2, spike + Math.abs(Math.sin(phase * 0.7)) * 1.1)).toFixed(1);
+        const anomaly = +Math.max(0, lastRawAnom - emfZeroShift).toFixed(1);
+        const heading = Math.round((42 + Math.sin(phase * 0.12) * 18 + 360) % 360);
+        emit("emfSample", { x, y, z, total, anomaly, accuracy: "high", heading });
       }, 90);
       return { available: true };
+    },
+    async zeroMagnetometer() {
+      emfZeroShift = lastRawAnom;
+      return { zeroed: true };
     },
     async stopMagnetometer() {
       clearInterval(emfTimer);
       emfTimer = null;
       return { running: false };
     },
-    async setTorch({ on }) {
-      return { supported: true, on: !!on };
+    async startOpticCamera() {
+      clearInterval(opticGlintTimer);
+      let gTick = 0;
+      opticGlintTimer = setInterval(() => {
+        gTick++;
+        if (gTick % 2 === 0) {
+          emit("opticGlints", {
+            glints: [
+              { x: +(0.61 + Math.sin(gTick * 0.4) * 0.015).toFixed(3), y: +(0.37 + Math.cos(gTick * 0.3) * 0.012).toFixed(3), strength: 89 },
+            ],
+          });
+        }
+      }, 320);
+      return { started: true, hasTorch: true };
+    },
+    async stopOpticCamera() {
+      clearInterval(opticGlintTimer);
+      opticGlintTimer = null;
+      return { stopped: true };
+    },
+    async updateOpticLayout() {},
+    async setOpticFilter({ filter }) {
+      return { filter };
+    },
+    async setOpticZoom({ zoom }) {
+      return { zoom };
+    },
+    async setOpticFocus() {},
+    async setTorch({ on, mode }) {
+      const m = mode || (on ? "high" : "off");
+      return { supported: true, on: m !== "off", mode: m };
     },
     async pulseHaptic() {},
     async openSettings() {},

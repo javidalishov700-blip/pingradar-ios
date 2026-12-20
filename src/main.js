@@ -30,6 +30,9 @@ import {
   RefreshCw,
   ShieldCheck,
   Pencil,
+  ChevronRight,
+  Activity,
+  ExternalLink,
   createElement,
 } from "lucide";
 import { t, setLang } from "./i18n";
@@ -40,6 +43,8 @@ import {
   estimateMeters,
   proximityZone,
   decodeBleServices,
+  decodePort,
+  formatBearing,
 } from "./sensors";
 import {
   createRadarScope,
@@ -115,15 +120,21 @@ const state = {
   wifiDevices: [],
   emfRunning: false,
   emfAvailable: true,
-  emfCurrent: { x: 0, y: 0, z: 0, total: 0 },
-  emfBaseline: 45,
+  emfMode: "anomaly", // anomaly | total
+  emfCurrent: { x: 0, y: 0, z: 0, total: 0, anomaly: 0, accuracy: "high", heading: -1 },
+  emfBaseline: 46,
   emfPeak: 0,
-  emfSamples: [],
+  emfAnomalyPeak: 0,
+  emfTotalSamples: [],
+  emfAnomalySamples: [],
   opticRunning: false,
+  opticPreviewBackdrop: false,
   opticFilter: "red",
   opticZoom: 1,
-  opticTorchMode: "off", // off | on | strobe
+  opticTorchMode: "off", // off | low | high | strobe
+  opticGlints: [],
   opticError: "",
+  opticDenied: false,
   privacyRequired: false,
   trackingId: null,
 };
@@ -132,9 +143,14 @@ let stopRadarAnim = null;
 let stopEmfAnim = null;
 let stopTrackerAnim = null;
 let trackerPulseTimer = null;
-let strobeTimer = null;
 let opticStream = null;
 let lastEmfTickAt = 0;
+
+// Anti-jump BLE list state
+let bleOrderIds = [];
+let lastBleSortAt = 0;
+let blePointerDown = false;
+let bleLastFilterKey = "";
 
 // Native iOS AdMob & StoreKit 2
 const ads =
@@ -153,6 +169,7 @@ const ads =
 const membership = createMembership(ads, () => {
   updateTopBar();
   syncBanner();
+  syncNativeOpticLayout();
 });
 
 function syncBanner() {
@@ -164,6 +181,37 @@ function syncBanner() {
     window.innerHeight >= 560 &&
     (state.tab === "ble" || state.tab === "wifi" || state.tab === "emf");
   ads.banner(shouldShow);
+}
+
+function getOpticVisibleRect() {
+  const frame = $("#optic-frame");
+  const stage = $("#stage");
+  if (!frame || !stage) return null;
+  const fr = frame.getBoundingClientRect();
+  const sr = stage.getBoundingClientRect();
+  const top = Math.max(fr.top, sr.top);
+  const bottom = Math.min(fr.bottom, sr.bottom);
+  const left = Math.max(fr.left, sr.left);
+  const right = Math.min(fr.right, sr.right);
+  const width = Math.max(0, right - left);
+  const height = Math.max(0, bottom - top);
+  return { x: left, y: top, width, height };
+}
+
+function syncNativeOpticLayout() {
+  if (!isNative || !state.opticRunning) return;
+  const modalOpen = !!$("dialog[open]");
+  const visible = !document.hidden && !modalOpen && state.tab === "optic";
+  if (!visible) {
+    void sensors.updateOpticLayout?.({ x: 0, y: 0, width: 0, height: 0, visible: false }).catch(() => {});
+    return;
+  }
+  const rect = getOpticVisibleRect();
+  if (!rect || rect.width < 12 || rect.height < 12) {
+    void sensors.updateOpticLayout?.({ x: 0, y: 0, width: 0, height: 0, visible: false }).catch(() => {});
+    return;
+  }
+  void sensors.updateOpticLayout?.({ ...rect, visible: true }).catch(() => {});
 }
 
 function ensureProFeature(contextTitle, onGranted) {
@@ -182,7 +230,7 @@ function ensureProFeature(contextTitle, onGranted) {
 // Helpers
 function inferBleCategory(d) {
   const lower = `${d.name || ""} ${d.brand || ""} ${d.modelHint || ""}`.toLowerCase();
-  if (d.hint === "audio" || /airpods|buds|beats|headphone|wh-|wf-|bose|jbl|sony|earbud|speaker|sennheiser|jabra/.test(lower)) {
+  if (d.hint === "audio" || /airpods|buds|beats|headphone|wh-|wf-|bose|jbl|sony|earbud|speaker|sennheiser|jabra|soundcore/.test(lower)) {
     return "audio";
   }
   if (d.hint === "tracker" || /airtag|find my|tile|smarttag|chipolo|tracker/.test(lower)) {
@@ -203,6 +251,7 @@ function bleIcon(cat) {
 
 function wifiIcon(cat) {
   switch (cat) {
+    case "self": return Smartphone;
     case "router": return Router;
     case "camera": return Camera;
     case "media": return Tv;
@@ -217,6 +266,7 @@ function wifiIcon(cat) {
 
 function categoryLabel(cat) {
   const map = {
+    self: "catSelf",
     router: "catRouter",
     camera: "catCamera",
     media: "catMedia",
@@ -242,6 +292,10 @@ function displayBleName(d) {
   return t("unnamedDevice");
 }
 
+function isNamedBleDevice(d) {
+  return !!(savedDevices[d.id]?.label || d.name || d.modelHint || d.brand);
+}
+
 function formatAge(seenAt) {
   if (!seenAt) return t("outOfRange");
   const sec = Math.floor((Date.now() - seenAt) / 1000);
@@ -250,39 +304,53 @@ function formatAge(seenAt) {
   return t("lastSeenMin", { n: Math.floor(sec / 60) });
 }
 
-function getFilteredBleDevices() {
+function computeProximityTrend(history = []) {
+  if (history.length < 6) return { key: "trendSteady", cls: "steady" };
+  const recent = history.slice(-3);
+  const earlier = history.slice(-7, -3);
+  const avgA = recent.reduce((s, v) => s + v, 0) / recent.length;
+  const avgB = earlier.reduce((s, v) => s + v, 0) / earlier.length;
+  const diff = avgA - avgB;
+  if (diff >= 3.5) return { key: "trendCloser", cls: "closer" };
+  if (diff <= -3.5) return { key: "trendFarther", cls: "farther" };
+  return { key: "trendSteady", cls: "steady" };
+}
+
+function getFilteredBleDevices(forceSort = false) {
   const now = Date.now();
   const q = state.bleQuery.trim().toLowerCase();
-  const out = [];
-  const seenIds = new Set();
+  const byId = new Map();
 
   for (const d of state.bleMap.values()) {
     const isSaved = !!savedDevices[d.id];
     if (now - d.seenAt > 45_000 && !isSaved) continue;
-    seenIds.add(d.id);
     const cat = inferBleCategory(d);
     if (state.bleFilter === "saved" && !isSaved) continue;
+    if (state.bleFilter === "named" && !isNamedBleDevice(d)) continue;
     if (state.bleFilter === "audio" && cat !== "audio") continue;
     if (state.bleFilter === "apple" && d.brand !== "Apple") continue;
     if (state.bleFilter === "trackers" && cat !== "tracker") continue;
     if (q) {
       const svcs = decodeBleServices(d.services).join(" ");
-      const hay = `${displayBleName(d)} ${d.brand || ""} ${d.modelHint || ""} ${svcs}`.toLowerCase();
+      const hay = `${displayBleName(d)} ${d.brand || ""} ${d.modelHint || ""} ${d.companyHex || ""} ${svcs}`.toLowerCase();
       if (!hay.includes(q)) continue;
     }
-    out.push({ ...d, stale: now - d.seenAt > 20_000 });
+    byId.set(d.id, { ...d, stale: now - d.seenAt > 20_000 });
   }
 
   // Include saved devices that are currently out of range when viewing My Devices
   if (state.bleFilter === "saved") {
     for (const [id, meta] of Object.entries(savedDevices)) {
-      if (seenIds.has(id)) continue;
+      if (byId.has(id)) continue;
       if (q && !`${meta.label} ${meta.brand || ""}`.toLowerCase().includes(q)) continue;
-      out.push({
+      byId.set(id, {
         id,
         name: meta.label,
         brand: meta.brand || "",
         hint: meta.hint || "",
+        companyHex: meta.companyHex || "",
+        connectable: false,
+        packets: 0,
         rssi: -99,
         smoothRssi: -99,
         proximity: 0,
@@ -295,10 +363,40 @@ function getFilteredBleDevices() {
     }
   }
 
-  out.sort((a, b) => {
-    if (a.stale !== b.stale) return a.stale ? 1 : -1;
-    return b.proximity - a.proximity;
-  });
+  const filterKey = `${state.bleFilter}|${q}`;
+  const shouldResort =
+    forceSort ||
+    filterKey !== bleLastFilterKey ||
+    (!blePointerDown && now - lastBleSortAt >= 1200) ||
+    bleOrderIds.length === 0;
+
+  if (shouldResort) {
+    const sorted = Array.from(byId.values()).sort((a, b) => {
+      if (a.stale !== b.stale) return a.stale ? 1 : -1;
+      return b.proximity - a.proximity || displayBleName(a).localeCompare(displayBleName(b));
+    });
+    bleOrderIds = sorted.map((d) => d.id);
+    lastBleSortAt = now;
+    bleLastFilterKey = filterKey;
+    return sorted;
+  }
+
+  // Keep existing visual order stable while pointer is down or between 1.2s sort ticks
+  const out = [];
+  const placed = new Set();
+  for (const id of bleOrderIds) {
+    const item = byId.get(id);
+    if (item) {
+      out.push(item);
+      placed.add(id);
+    }
+  }
+  for (const item of byId.values()) {
+    if (!placed.has(item.id)) {
+      out.push(item);
+      bleOrderIds.push(item.id);
+    }
+  }
   return out;
 }
 
@@ -344,6 +442,10 @@ function mountShell() {
   $("#top-settings-btn").append(iconEl(Settings));
   $("#top-settings-btn").onclick = openSettings;
   $("#top-pro-btn").onclick = () => membership.open();
+
+  $("#stage").addEventListener("scroll", () => {
+    if (isNative && state.opticRunning) requestAnimationFrame(syncNativeOpticLayout);
+  }, { passive: true });
 
   const tabDefs = [
     ["ble", Bluetooth, "tabBluetooth"],
@@ -414,7 +516,7 @@ function renderTab() {
 }
 
 // ---------------------------------------------------------
-// TAB 1: BLUETOOTH RADAR
+// TAB 1: BLUETOOTH RADAR (Anti-Jump In-Place Updates + Named Filter)
 // ---------------------------------------------------------
 function renderBleTab() {
   const stage = $("#stage");
@@ -427,7 +529,7 @@ function renderBleTab() {
             <span class="live-dot ${state.bleScanning ? "on" : ""}" id="ble-live-dot"></span>
             <span id="ble-status-text">${state.bleScanning ? t("scanActive") : t("scanPaused")}</span>
           </div>
-          <div class="count-big" id="ble-count-text">${t("devicesFound", { n: getFilteredBleDevices().length })}</div>
+          <div class="count-big" id="ble-count-text">${t("devicesFound", { n: getFilteredBleDevices(true).length })}</div>
           <button class="btn ${state.bleScanning ? "btn-secondary" : "btn-emerald"}" id="ble-toggle-btn"></button>
         </div>
       </div>
@@ -440,6 +542,7 @@ function renderBleTab() {
       <div class="filter-pills" id="ble-filters">
         ${[
           ["all", "filterAll"],
+          ["named", "filterNamed"],
           ["saved", "savedOnly"],
           ["audio", "filterAudio"],
           ["apple", "filterApple"],
@@ -466,7 +569,7 @@ function renderBleTab() {
 
   $("#ble-search").oninput = (e) => {
     state.bleQuery = e.target.value;
-    updateBleListDom();
+    updateBleListDom(true);
   };
 
   $("#ble-filters").onclick = (e) => {
@@ -476,19 +579,101 @@ function renderBleTab() {
     for (const p of document.querySelectorAll("#ble-filters .pill")) {
       p.classList.toggle("active", p.dataset.filter === state.bleFilter);
     }
-    updateBleListDom();
+    updateBleListDom(true);
   };
+
+  const listEl = $("#ble-list");
+  listEl.addEventListener("pointerdown", () => { blePointerDown = true; });
+  listEl.addEventListener("pointerup", () => { blePointerDown = false; });
+  listEl.addEventListener("pointercancel", () => { blePointerDown = false; });
 
   stopRadarAnim = createRadarScope($("#ble-radar-canvas"), () => ({
     scanning: state.bleScanning,
-    devices: getFilteredBleDevices().filter((d) => !d.stale),
+    devices: getFilteredBleDevices(false).filter((d) => !d.stale),
     savedIds: new Set(Object.keys(savedDevices)),
   }));
 
-  updateBleListDom();
+  updateBleListDom(true);
 }
 
-function updateBleListDom() {
+function buildBleRow(d) {
+  const row = document.createElement("div");
+  row.className = "device-row";
+  row.dataset.id = d.id;
+
+  const icBox = document.createElement("div");
+  icBox.className = "dev-icon";
+
+  const info = document.createElement("div");
+  info.className = "dev-info";
+  info.innerHTML = `<div class="dev-name"></div><div class="dev-sub"></div>`;
+
+  const right = document.createElement("div");
+  right.className = "dev-right";
+
+  const barsWrap = document.createElement("div");
+  barsWrap.className = "bars-wrap";
+
+  const rssiCol = document.createElement("div");
+  rssiCol.className = "rssi-col";
+
+  const starBtn = document.createElement("button");
+  starBtn.className = "star-btn";
+  starBtn.setAttribute("aria-label", t("saveDevice"));
+  starBtn.append(iconEl(Star));
+  starBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    const cur = state.bleMap.get(d.id) || d;
+    toggleSavedDevice(cur);
+  };
+
+  right.append(barsWrap, rssiCol, starBtn);
+  row.append(icBox, info, right);
+  row.onclick = () => {
+    ensureProFeature(t("trackerTitle"), () => openProximityTracker(d.id));
+  };
+  patchBleRow(row, d);
+  return row;
+}
+
+function patchBleRow(row, d) {
+  const cat = inferBleCategory(d);
+  const zone = proximityZone(d.proximity);
+  const isSaved = !!savedDevices[d.id];
+  const distStr = d.stale ? t("outOfRange") : estimateMeters(d.smoothRssi, d.txPower);
+  const ageStr = formatAge(d.seenAt);
+
+  row.className = `device-row ${d.stale ? "stale" : ""}`;
+
+  const icBox = row.querySelector(".dev-icon");
+  const iconSig = `${cat}|${isSaved ? 1 : 0}`;
+  if (icBox.dataset.sig !== iconSig) {
+    icBox.dataset.sig = iconSig;
+    icBox.className = `dev-icon ${isSaved ? "saved" : ""}`;
+    icBox.innerHTML = "";
+    icBox.append(iconEl(bleIcon(cat)));
+  }
+
+  row.querySelector(".dev-name").textContent = displayBleName(d);
+  row.querySelector(".dev-sub").innerHTML = `
+    <span class="tag">${escapeHtml(d.brand || categoryLabel(cat))}</span>
+    <span>${escapeHtml(distStr)}</span>
+    <span>·</span>
+    <span>${escapeHtml(ageStr)}</span>
+  `;
+
+  row.querySelector(".bars-wrap").innerHTML = signalBarsHtml(d.stale ? 0 : d.proximity, zone.tone);
+
+  const pctCls = zone.tone === "hot" ? "" : zone.tone === "warm" ? "warm" : "cold";
+  row.querySelector(".rssi-col").innerHTML = d.stale
+    ? `<div class="rssi-dbm">—</div>`
+    : `<div class="rssi-pct ${pctCls}">${d.proximity}%</div><div class="rssi-dbm">${Math.round(d.smoothRssi)} dBm</div>`;
+
+  const starBtn = row.querySelector(".star-btn");
+  starBtn.className = `star-btn ${isSaved ? "on" : ""}`;
+}
+
+function updateBleListDom(forceSort = false) {
   if (state.tab !== "ble") return;
   const listEl = $("#ble-list");
   if (!listEl) return;
@@ -517,7 +702,7 @@ function updateBleListDom() {
     return;
   }
 
-  const devices = getFilteredBleDevices();
+  const devices = getFilteredBleDevices(forceSort);
   if (cnt) cnt.textContent = t("devicesFound", { n: devices.filter((d) => !d.stale).length });
 
   if (!devices.length) {
@@ -525,62 +710,33 @@ function updateBleListDom() {
     return;
   }
 
-  listEl.innerHTML = "";
-  for (const d of devices) {
-    const cat = inferBleCategory(d);
-    const zone = proximityZone(d.proximity);
-    const isSaved = !!savedDevices[d.id];
-    const distStr = d.stale ? t("outOfRange") : estimateMeters(d.smoothRssi, d.txPower);
-    const ageStr = formatAge(d.seenAt);
-
-    const row = document.createElement("div");
-    row.className = `device-row ${d.stale ? "stale" : ""}`;
-
-    const icBox = document.createElement("div");
-    icBox.className = `dev-icon ${isSaved ? "saved" : ""}`;
-    icBox.append(iconEl(bleIcon(cat)));
-
-    const info = document.createElement("div");
-    info.className = "dev-info";
-    info.innerHTML = `
-      <div class="dev-name">${escapeHtml(displayBleName(d))}</div>
-      <div class="dev-sub">
-        <span class="tag">${escapeHtml(d.brand || categoryLabel(cat))}</span>
-        <span>${distStr}</span>
-        <span>·</span>
-        <span>${ageStr}</span>
-      </div>
-    `;
-
-    const right = document.createElement("div");
-    right.className = "dev-right";
-
-    const rssiCol = document.createElement("div");
-    rssiCol.className = "rssi-col";
-    const pctCls = zone.tone === "hot" ? "" : zone.tone === "warm" ? "warm" : "cold";
-    rssiCol.innerHTML = d.stale
-      ? `<div class="rssi-dbm">—</div>`
-      : `<div class="rssi-pct ${pctCls}">${d.proximity}%</div><div class="rssi-dbm">${Math.round(d.smoothRssi)} dBm</div>`;
-
-    const barsWrap = document.createElement("div");
-    barsWrap.innerHTML = signalBarsHtml(d.stale ? 0 : d.proximity, zone.tone);
-
-    const starBtn = document.createElement("button");
-    starBtn.className = `star-btn ${isSaved ? "on" : ""}`;
-    starBtn.setAttribute("aria-label", t("saveDevice"));
-    starBtn.append(iconEl(Star));
-    starBtn.onclick = (ev) => {
-      ev.stopPropagation();
-      toggleSavedDevice(d);
-    };
-
-    right.append(barsWrap, rssiCol, starBtn);
-    row.append(icBox, info, right);
-    row.onclick = () => {
-      ensureProFeature(t("trackerTitle"), () => openProximityTracker(d.id));
-    };
-    listEl.append(row);
+  // Clear empty-box if previously empty
+  if (listEl.querySelector(".empty-box")) {
+    listEl.innerHTML = "";
   }
+
+  const existingRows = new Map();
+  for (const child of Array.from(listEl.children)) {
+    if (child.dataset?.id) existingRows.set(child.dataset.id, child);
+  }
+
+  const keepIds = new Set(devices.map((d) => d.id));
+  for (const [id, el] of existingRows) {
+    if (!keepIds.has(id)) el.remove();
+  }
+
+  devices.forEach((d, idx) => {
+    let row = existingRows.get(d.id);
+    if (!row) {
+      row = buildBleRow(d);
+    } else {
+      patchBleRow(row, d);
+    }
+    const atPos = listEl.children[idx];
+    if (atPos !== row) {
+      listEl.insertBefore(row, atPos || null);
+    }
+  });
 }
 
 function toggleSavedDevice(d) {
@@ -592,12 +748,13 @@ function toggleSavedDevice(d) {
       label: displayBleName(d),
       brand: d.brand || "",
       hint: d.hint || "",
+      companyHex: d.companyHex || "",
       lastSeenAt: d.seenAt || Date.now(),
       lastRssi: Math.round(d.smoothRssi || d.rssi || -99),
     };
   }
   saveJSON("pr_saved_devices", savedDevices);
-  updateBleListDom();
+  updateBleListDom(true);
 }
 
 async function startBleScan() {
@@ -608,7 +765,7 @@ async function startBleScan() {
   } catch {
     state.bleScanning = false;
   }
-  updateBleListDom();
+  updateBleListDom(true);
 }
 
 async function stopBleScan() {
@@ -618,17 +775,24 @@ async function stopBleScan() {
     // ignore
   }
   state.bleScanning = false;
-  updateBleListDom();
+  updateBleListDom(false);
 }
 
 // ---------------------------------------------------------
-// PROXIMITY TRACKER SHEET (Hot/Cold Radar + Rename + Services)
+// PROXIMITY TRACKER SHEET (Hot/Cold Radar + Trend + RF Telemetry)
 // ---------------------------------------------------------
 function openProximityTracker(deviceId) {
   if (!state.bleScanning) void startBleScan();
   state.trackingId = deviceId;
 
-  const dev = state.bleMap.get(deviceId) || { id: deviceId, name: savedDevices[deviceId]?.label || "", services: [] };
+  const dev = state.bleMap.get(deviceId) || {
+    id: deviceId,
+    name: savedDevices[deviceId]?.label || "",
+    companyHex: savedDevices[deviceId]?.companyHex || "",
+    connectable: false,
+    packets: 0,
+    services: [],
+  };
   const decodedServices = decodeBleServices(dev.services);
 
   const box = document.createElement("dialog");
@@ -649,20 +813,24 @@ function openProximityTracker(deviceId) {
     <canvas class="tracker-dial" id="trk-dial"></canvas>
     <div class="tracker-zone">
       <strong id="trk-zone-label">—</strong>
-      <span id="trk-dist-label">—</span>
+      <div class="tracker-meta-line">
+        <span id="trk-dist-label">—</span>
+        <span class="trend-pill" id="trk-trend">${t("trendSteady")}</span>
+      </div>
     </div>
     <div class="tracker-stats">
       <div class="stat-tile"><small>${t("signalDbm")}</small><strong id="trk-rssi">—</strong></div>
       <div class="stat-tile"><small>${t("peakSignal")}</small><strong id="trk-peak">—</strong></div>
       <div class="stat-tile"><small>${t("estDistance")}</small><strong id="trk-meters">—</strong></div>
     </div>
-    ${
-      decodedServices.length
-        ? `<div class="service-chips">${decodedServices
-            .map((s) => `<span class="tag">${escapeHtml(s)}</span>`)
-            .join("")}</div>`
-        : ""
-    }
+    <div class="rf-meta-row">
+      <div class="rf-cell"><small>${t("companyIdLabel")}</small><strong id="trk-vendor">${escapeHtml(dev.companyHex || "—")}</strong></div>
+      <div class="rf-cell"><small>${t("connectableLabel")}</small><strong id="trk-mode">${dev.connectable ? t("connectableYes") : t("connectableNo")}</strong></div>
+      <div class="rf-cell"><small>${t("packetsLabel")}</small><strong id="trk-pkts">${dev.packets || 0}</strong></div>
+    </div>
+    <div class="service-chips" id="trk-services" ${decodedServices.length ? "" : "hidden"}>
+      ${decodedServices.map((s) => `<span class="tag">${escapeHtml(s)}</span>`).join("")}
+    </div>
     <p class="sheet-sub" style="text-align:center">${t("trackerHint")}</p>
     <div class="action-row">
       <button class="btn btn-secondary ${soundEnabled ? "active" : ""}" id="trk-sound"></button>
@@ -690,13 +858,14 @@ function openProximityTracker(deviceId) {
       label,
       brand: cur.brand || "",
       hint: cur.hint || "",
+      companyHex: cur.companyHex || "",
       lastSeenAt: cur.seenAt || Date.now(),
       lastRssi: Math.round(cur.smoothRssi || cur.rssi || -99),
     };
     saveJSON("pr_saved_devices", savedDevices);
     box.querySelector("#trk-title").textContent = label;
     renameBar.hidden = true;
-    updateBleListDom();
+    updateBleListDom(true);
   };
 
   function syncTrackerControls() {
@@ -713,29 +882,60 @@ function openProximityTracker(deviceId) {
 
   function updateTrackerReadout() {
     const cur = state.bleMap.get(deviceId);
-    if (!cur) return;
+    const isStale = !cur || Date.now() - cur.seenAt > 20_000;
+    const trendEl = box.querySelector("#trk-trend");
+
+    if (isStale) {
+      box.querySelector("#trk-zone-label").textContent = t("waitingSignal");
+      box.querySelector("#trk-dist-label").textContent = t("outOfRange");
+      trendEl.textContent = t("trendSteady");
+      trendEl.className = "trend-pill";
+      box.querySelector("#trk-rssi").textContent = "—";
+      box.querySelector("#trk-peak").textContent = cur ? `${Math.round(cur.peakRssi)} dBm` : "—";
+      box.querySelector("#trk-meters").textContent = "—";
+      return;
+    }
+
     const z = proximityZone(cur.proximity);
     const meters = estimateMeters(cur.smoothRssi, cur.txPower);
+    const tr = computeProximityTrend(cur.history);
     box.querySelector("#trk-zone-label").textContent = t(z.key);
     box.querySelector("#trk-dist-label").textContent = meters;
+    trendEl.textContent = t(tr.key);
+    trendEl.className = `trend-pill ${tr.cls}`;
     box.querySelector("#trk-rssi").textContent = `${Math.round(cur.smoothRssi)} dBm`;
     box.querySelector("#trk-peak").textContent = `${Math.round(cur.peakRssi)} dBm`;
     box.querySelector("#trk-meters").textContent = meters;
+    box.querySelector("#trk-vendor").textContent = cur.companyHex || "—";
+    box.querySelector("#trk-mode").textContent = cur.connectable ? t("connectableYes") : t("connectableNo");
+    box.querySelector("#trk-pkts").textContent = String(cur.packets || 1);
+
+    const svcs = decodeBleServices(cur.services);
+    const svcWrap = box.querySelector("#trk-services");
+    if (svcs.length && svcWrap.hidden) {
+      svcWrap.hidden = false;
+      svcWrap.innerHTML = svcs.map((s) => `<span class="tag">${escapeHtml(s)}</span>`).join("");
+    }
   }
 
   function schedulePulse() {
     clearTimeout(trackerPulseTimer);
     if (!box.open) return;
     const cur = state.bleMap.get(deviceId);
-    const pct = cur ? cur.proximity : 10;
-    const p01 = pct / 100;
-    if (soundEnabled) playSonarPing(p01);
-    if (hapticsEnabled) {
-      const style = pct >= 78 ? "heavy" : pct >= 48 ? "medium" : "light";
-      void sensors.pulseHaptic({ style }).catch(() => {});
+    const live = cur && Date.now() - cur.seenAt <= 20_000;
+    const pct = live ? cur.proximity : 0;
+    if (live) {
+      const p01 = pct / 100;
+      if (soundEnabled) playSonarPing(p01);
+      if (hapticsEnabled) {
+        const style = pct >= 78 ? "heavy" : pct >= 48 ? "medium" : "light";
+        void sensors.pulseHaptic({ style }).catch(() => {});
+      }
+      const interval = Math.round(1120 - p01 * 900);
+      trackerPulseTimer = setTimeout(schedulePulse, Math.max(200, interval));
+    } else {
+      trackerPulseTimer = setTimeout(schedulePulse, 900);
     }
-    const interval = Math.round(1120 - p01 * 900);
-    trackerPulseTimer = setTimeout(schedulePulse, Math.max(200, interval));
   }
 
   box.querySelector("#trk-sound").onclick = () => {
@@ -759,6 +959,7 @@ function openProximityTracker(deviceId) {
     state.trackingId = null;
     box.remove();
     syncBanner();
+    syncNativeOpticLayout();
     recordHelpfulSession();
     void ads?.showInterstitialIfReady();
   };
@@ -768,12 +969,14 @@ function openProximityTracker(deviceId) {
   updateTrackerReadout();
   box.showModal();
   syncBanner();
+  syncNativeOpticLayout();
 
   stopTrackerAnim = createProximityDial(box.querySelector("#trk-dial"), () => {
     const cur = state.bleMap.get(deviceId);
+    const live = cur && Date.now() - cur.seenAt <= 20_000;
     updateTrackerReadout();
     return {
-      pct: cur ? cur.proximity : 0,
+      pct: live ? cur.proximity : 0,
       history: cur ? cur.history : [],
     };
   });
@@ -781,7 +984,7 @@ function openProximityTracker(deviceId) {
 }
 
 // ---------------------------------------------------------
-// TAB 2: LOCAL WI-FI / LAN SUBNET + BONJOUR SCANNER
+// TAB 2: DEEP LOCAL WI-FI / LAN SCANNER + HOST INSPECTOR
 // ---------------------------------------------------------
 function renderWifiTab() {
   const stage = $("#stage");
@@ -849,6 +1052,12 @@ function renderWifiTab() {
   updateWifiDom();
 }
 
+function ipLastOctet(ip) {
+  if (!ip) return 999;
+  const n = Number(String(ip).split(".").pop());
+  return Number.isFinite(n) ? n : 999;
+}
+
 function updateWifiDom() {
   if (state.tab !== "wifi") return;
   const list = $("#wifi-list");
@@ -890,15 +1099,20 @@ function updateWifiDom() {
   let items = [...state.wifiDevices];
   if (state.wifiFilter === "camera") items = items.filter((d) => d.category === "camera");
   else if (state.wifiFilter === "media") items = items.filter((d) => d.category === "media" || d.category === "speaker");
-  else if (state.wifiFilter === "lan") items = items.filter((d) => d.source === "lan" || !!d.ip);
+  else if (state.wifiFilter === "lan") items = items.filter((d) => d.source === "lan" || d.source === "local" || !!d.ip);
 
   if (!items.length) {
     list.innerHTML = `<div class="empty-box"><p>${t("wifiEmpty")}</p></div>`;
     return;
   }
 
-  const priority = { camera: 4, router: 3, media: 2, speaker: 2, apple: 1 };
-  items.sort((a, b) => (priority[b.category] || 0) - (priority[a.category] || 0) || a.name.localeCompare(b.name));
+  const priority = { camera: 6, router: 5, self: 4, media: 3, speaker: 3, computer: 2, apple: 2, printer: 1, smart: 1 };
+  items.sort(
+    (a, b) =>
+      (priority[b.category] || 0) - (priority[a.category] || 0) ||
+      ipLastOctet(a.ip) - ipLastOctet(b.ip) ||
+      a.name.localeCompare(b.name),
+  );
 
   list.innerHTML = "";
   for (const d of items) {
@@ -908,19 +1122,146 @@ function updateWifiDom() {
     ic.className = `dev-icon ${d.category === "camera" ? "warn" : ""}`;
     ic.append(iconEl(wifiIcon(d.category)));
 
-    const tagCls = d.category === "camera" ? "camera" : d.category === "router" ? "router" : "";
+    const tagCls =
+      d.category === "camera" ? "camera" : d.category === "router" ? "router" : d.category === "self" ? "self" : "";
+    const metaLabel =
+      d.category === "self"
+        ? [d.ip, d.banner].filter(Boolean).join(" · ")
+        : d.ip && !String(d.name || "").includes(d.ip)
+          ? `${d.ip} · ${d.serviceType}`
+          : d.serviceType;
+
     const info = document.createElement("div");
     info.className = "dev-info";
     info.innerHTML = `
       <div class="dev-name">${escapeHtml(d.name)}</div>
       <div class="dev-sub">
         <span class="tag ${tagCls}">${escapeHtml(categoryLabel(d.category))}</span>
-        <span style="font-family:var(--mono);font-size:10.5px">${escapeHtml(d.serviceType)}</span>
+        <span style="font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(metaLabel)}</span>
       </div>
     `;
-    row.append(ic, info);
+
+    const right = document.createElement("div");
+    right.className = "wifi-right";
+    if (d.category === "self") {
+      right.innerHTML = `<span class="rtt-chip dim">0 ms</span>`;
+    } else if (typeof d.rttMs === "number" && d.rttMs >= 0) {
+      right.innerHTML = `<span class="rtt-chip">${d.rttMs} ms</span>`;
+    }
+    const chev = iconEl(ChevronRight);
+    chev.classList.add("row-chevron");
+    right.append(chev);
+
+    row.append(ic, info, right);
+    row.onclick = () => openWifiInspector(d);
     list.append(row);
   }
+}
+
+function openWifiInspector(host) {
+  const ports = Array.isArray(host.ports) ? host.ports : [];
+  const webPort = ports.includes(443)
+    ? 443
+    : ports.includes(80)
+      ? 80
+      : ports.includes(8443)
+        ? 8443
+        : ports.includes(8080)
+          ? 8080
+          : null;
+  const webUrl =
+    host.ip && webPort
+      ? `${webPort === 443 || webPort === 8443 ? "https" : "http"}://${host.ip}${webPort === 80 || webPort === 443 ? "" : `:${webPort}`}`
+      : "";
+
+  const box = document.createElement("dialog");
+  box.className = "sheet";
+  box.innerHTML = `
+    <div class="sheet-grabber" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2>${escapeHtml(host.name)}</h2>
+      <button class="icon-btn" id="wi-close" aria-label="${t("close")}">✕</button>
+    </div>
+    <p class="sheet-sub">${escapeHtml(categoryLabel(host.category))}${host.serviceType ? ` · ${escapeHtml(host.serviceType)}` : ""}</p>
+    <div class="inspector-grid">
+      <div class="inspector-cell"><small>${t("ipLabel")}</small><strong>${escapeHtml(host.ip || "—")}</strong></div>
+      <div class="inspector-cell"><small>${t("hostnameLabel")}</small><strong>${escapeHtml(host.hostname || "—")}</strong></div>
+      <div class="inspector-cell"><small>${t("latencyLabel")}</small><strong id="wi-rtt">${typeof host.rttMs === "number" && host.rttMs >= 0 ? `${host.rttMs} ms` : "—"}</strong></div>
+      <div class="inspector-cell"><small>${t("bannerLabel")}</small><strong>${escapeHtml(host.banner || "—")}</strong></div>
+    </div>
+    <p class="inspector-section-label">${t("openPortsLabel")}</p>
+    ${
+      ports.length
+        ? `<div class="port-list">${ports
+            .map((p) => {
+              const info = decodePort(p);
+              return `<span class="port-chip ${info.risk === "normal" ? "" : info.risk}"><code>:${p}</code>${escapeHtml(info.label)}</span>`;
+            })
+            .join("")}</div>`
+        : `<p class="sheet-sub" style="margin-bottom:12px">${t("noOpenPorts")}</p>`
+    }
+    <div class="ping-output" id="wi-ping-out" hidden></div>
+    <div class="${webUrl ? "action-row" : ""}">
+      <button class="btn btn-emerald ${webUrl ? "" : "btn-block"}" id="wi-ping-btn" ${host.ip ? "" : "disabled"}></button>
+      ${webUrl ? `<button class="btn btn-secondary" id="wi-web-btn"></button>` : ""}
+    </div>
+  `;
+
+  const pingBtn = box.querySelector("#wi-ping-btn");
+  pingBtn.append(iconEl(Activity), document.createTextNode(t("pingHostBtn")));
+  const pingOut = box.querySelector("#wi-ping-out");
+
+  pingBtn.onclick = async () => {
+    if (!host.ip) return;
+    pingBtn.disabled = true;
+    pingBtn.innerHTML = "";
+    pingBtn.append(iconEl(Activity), document.createTextNode(t("pingingLabel")));
+    pingOut.hidden = true;
+    try {
+      const res = await sensors.pingHost({ ip: host.ip, port: ports[0] || 80 });
+      pingOut.hidden = false;
+      if (res && res.received > 0) {
+        pingOut.className = "ping-output";
+        pingOut.textContent = t("pingResult", {
+          rx: res.received,
+          tx: res.sent,
+          avg: res.avgMs,
+          min: res.minMs,
+          max: res.maxMs,
+        });
+        box.querySelector("#wi-rtt").textContent = `${res.avgMs} ms`;
+      } else {
+        pingOut.className = "ping-output err";
+        pingOut.textContent = t("pingNoReply");
+      }
+    } catch {
+      pingOut.hidden = false;
+      pingOut.className = "ping-output err";
+      pingOut.textContent = t("pingNoReply");
+    } finally {
+      pingBtn.disabled = false;
+      pingBtn.innerHTML = "";
+      pingBtn.append(iconEl(Activity), document.createTextNode(t("pingHostBtn")));
+    }
+  };
+
+  const webBtn = box.querySelector("#wi-web-btn");
+  if (webBtn && webUrl) {
+    webBtn.append(iconEl(ExternalLink), document.createTextNode(t("openWebBtn")));
+    webBtn.onclick = () => window.open(webUrl, "_blank", "noopener");
+  }
+
+  box.querySelector("#wi-close").onclick = () => box.close();
+  box.onclose = () => {
+    box.remove();
+    syncBanner();
+    syncNativeOpticLayout();
+  };
+
+  document.body.append(box);
+  box.showModal();
+  syncBanner();
+  syncNativeOpticLayout();
 }
 
 async function startWifiScan() {
@@ -952,7 +1293,7 @@ async function stopWifiScan() {
 }
 
 // ---------------------------------------------------------
-// TAB 3: MAGNETIC FIELD (EMF) OSCILLOSCOPE + PEAK HOLD
+// TAB 3: CALIBRATED ROTATION-INVARIANT MAGNETIC FIELD (EMF)
 // ---------------------------------------------------------
 function renderEmfTab() {
   const stage = $("#stage");
@@ -962,6 +1303,16 @@ function renderEmfTab() {
       <p>${t("emfSubtitle")}</p>
     </div>
     <section class="instrument-panel">
+      <div class="emf-top-bar">
+        <div class="seg-switch" id="emf-mode-switch" role="tablist">
+          <button type="button" class="seg-btn ${state.emfMode === "anomaly" ? "active" : ""}" data-em="anomaly">${t("emfModeAnomaly")}</button>
+          <button type="button" class="seg-btn ${state.emfMode === "total" ? "active" : ""}" data-em="total">${t("emfModeTotal")}</button>
+        </div>
+        <div class="emf-chips">
+          <span class="cal-chip" id="emf-cal-chip">${t("emfCalHigh")}</span>
+          <span class="bearing-chip" id="emf-bearing" hidden>—</span>
+        </div>
+      </div>
       <div class="emf-hero">
         <div>
           <span class="emf-value" id="emf-total">0.0</span>
@@ -974,7 +1325,7 @@ function renderEmfTab() {
         <div class="axis-cell"><small>X</small><strong id="emf-x">0.0</strong></div>
         <div class="axis-cell"><small>Y</small><strong id="emf-y">0.0</strong></div>
         <div class="axis-cell"><small>Z</small><strong id="emf-z">0.0</strong></div>
-        <div class="axis-cell"><small>${t("emfDelta")}</small><strong id="emf-delta">+0.0</strong></div>
+        <div class="axis-cell"><small>${t("emfDelta")}</small><strong id="emf-earth">0.0</strong></div>
         <div class="axis-cell"><small>${t("emfPeak")}</small><strong id="emf-peak">0.0</strong></div>
       </div>
       <div class="action-row-3">
@@ -985,26 +1336,40 @@ function renderEmfTab() {
     </section>
   `;
 
+  $("#emf-mode-switch").onclick = (e) => {
+    const b = e.target.closest(".seg-btn");
+    if (!b) return;
+    state.emfMode = b.dataset.em;
+    for (const el of document.querySelectorAll("#emf-mode-switch .seg-btn")) {
+      el.classList.toggle("active", el.dataset.em === state.emfMode);
+    }
+    updateEmfDom();
+  };
+
   const toggleBtn = $("#emf-toggle-btn");
   toggleBtn.append(iconEl(Magnet), document.createTextNode(state.emfRunning ? t("emfStop") : t("emfStart")));
   toggleBtn.onclick = () => {
     if (state.emfRunning) void stopEmfSensor();
     else void startEmfSensor();
   };
-  $("#emf-zero-btn").onclick = () => {
-    if (state.emfCurrent.total > 0) {
-      state.emfBaseline = state.emfCurrent.total;
-      updateEmfDom();
-    }
+  $("#emf-zero-btn").onclick = async () => {
+    await sensors.zeroMagnetometer?.().catch(() => {});
+    if (state.emfCurrent.total > 0) state.emfBaseline = state.emfCurrent.total;
+    state.emfAnomalyPeak = 0;
+    state.emfAnomalySamples = [];
+    updateEmfDom();
   };
   $("#emf-peak-btn").onclick = () => {
-    state.emfPeak = state.emfCurrent.total;
+    state.emfAnomalyPeak = state.emfCurrent.anomaly || 0;
+    state.emfPeak = state.emfCurrent.total || 0;
     updateEmfDom();
   };
 
   stopEmfAnim = createEmfWaveCanvas($("#emf-wave-canvas"), () => ({
-    samples: state.emfSamples,
+    samples: state.emfMode === "anomaly" ? state.emfAnomalySamples : state.emfTotalSamples,
     baseline: state.emfBaseline,
+    mode: state.emfMode,
+    latestAnomaly: state.emfCurrent.anomaly || 0,
   }));
 
   if (!state.emfRunning) void startEmfSensor();
@@ -1015,23 +1380,39 @@ function updateEmfDom() {
   if (state.tab !== "emf") return;
   const tot = $("#emf-total");
   if (!tot) return;
-  const { x, y, z, total } = state.emfCurrent;
-  const delta = total - state.emfBaseline;
-  const absDelta = Math.abs(delta);
+  const { x = 0, y = 0, z = 0, total = 0, anomaly = 0, accuracy = "high", heading = -1 } = state.emfCurrent;
 
-  tot.textContent = total.toFixed(1);
+  const isAnomMode = state.emfMode === "anomaly";
+  tot.textContent = (isAnomMode ? anomaly : total).toFixed(1);
   $("#emf-x").textContent = x.toFixed(1);
   $("#emf-y").textContent = y.toFixed(1);
   $("#emf-z").textContent = z.toFixed(1);
-  $("#emf-delta").textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(1)}`;
-  $("#emf-peak").textContent = state.emfPeak.toFixed(1);
+  $("#emf-earth").textContent = total.toFixed(1);
+  $("#emf-peak").textContent = (isAnomMode ? state.emfAnomalyPeak : state.emfPeak).toFixed(1);
+
+  const calChip = $("#emf-cal-chip");
+  if (calChip) {
+    const low = accuracy === "uncalibrated" || accuracy === "low";
+    calChip.className = `cal-chip ${low ? "warn" : ""}`;
+    calChip.textContent = low ? t("emfCalLow") : t("emfCalHigh");
+  }
+
+  const bearEl = $("#emf-bearing");
+  if (bearEl) {
+    if (heading >= 0) {
+      bearEl.hidden = false;
+      bearEl.textContent = formatBearing(heading);
+    } else {
+      bearEl.hidden = true;
+    }
+  }
 
   const badge = $("#emf-badge");
   badge.className = "emf-badge";
-  if (absDelta > 35) {
+  if (anomaly >= 32) {
     badge.classList.add("high");
     badge.textContent = t("emfHigh");
-  } else if (absDelta > 15) {
+  } else if (anomaly >= 12) {
     badge.classList.add("elevated");
     badge.textContent = t("emfElevated");
   } else {
@@ -1045,8 +1426,10 @@ function updateEmfDom() {
 }
 
 async function startEmfSensor() {
-  state.emfSamples = [];
+  state.emfTotalSamples = [];
+  state.emfAnomalySamples = [];
   state.emfPeak = 0;
+  state.emfAnomalyPeak = 0;
   const res = await sensors.startMagnetometer().catch(() => ({ available: false }));
   state.emfAvailable = res?.available !== false;
   state.emfRunning = state.emfAvailable;
@@ -1063,8 +1446,15 @@ async function stopEmfSensor() {
 }
 
 // ---------------------------------------------------------
-// TAB 4: OPTICAL CHECK (Camera + 1x/2x/3x Zoom + Pulse Torch)
+// TAB 4: ZERO-FREEZE NATIVE OPTICAL CHECK + GLINT RADAR
 // ---------------------------------------------------------
+function torchLabelForMode(mode) {
+  if (mode === "low") return t("opticTorchLow");
+  if (mode === "high") return t("opticTorchHigh");
+  if (mode === "strobe") return t("opticTorchStrobe");
+  return t("opticTorchOff");
+}
+
 function renderOpticTab() {
   const stage = $("#stage");
   stage.innerHTML = `
@@ -1072,11 +1462,17 @@ function renderOpticTab() {
       <h2>${t("opticTitle")}</h2>
       <p>${t("opticSubtitle")}</p>
     </div>
-    <div class="optic-frame">
-      <video class="optic-video filter-${state.opticFilter}" id="optic-video" style="transform:scale(${state.opticZoom})" playsinline muted autoplay></video>
+    <div class="optic-frame" id="optic-frame">
+      <div class="optic-preview-backdrop filter-${state.opticFilter}" id="optic-preview-bg" ${!isNative && state.opticRunning && state.opticPreviewBackdrop ? "" : "hidden"}></div>
+      <video class="optic-video filter-${state.opticFilter}" id="optic-video" style="transform:scale(${state.opticZoom})" playsinline muted autoplay ${!isNative && state.opticRunning && !state.opticPreviewBackdrop ? "" : "hidden"}></video>
+      <div class="optic-hud-top" id="optic-hud-top" ${state.opticRunning ? "" : "hidden"}>
+        <span class="glint-pill" id="optic-glint-pill">${t("opticGlintsClear")}</span>
+        <span class="focus-hint">${t("opticTapFocus")}</span>
+      </div>
+      <div class="glint-layer" id="optic-glint-layer" ${state.opticRunning ? "" : "hidden"}></div>
       <div class="optic-reticle" id="optic-reticle" ${state.opticRunning ? "" : "hidden"}></div>
       <div class="zoom-bar" id="optic-zoom-bar" ${state.opticRunning ? "" : "hidden"}>
-        ${[1, 2, 3]
+        ${[1, 2, 3, 5]
           .map(
             (z) =>
               `<button class="zoom-pill ${state.opticZoom === z ? "active" : ""}" data-zoom="${z}">${z}×</button>`,
@@ -1090,6 +1486,7 @@ function renderOpticTab() {
         ["red", "opticFilterRed"],
         ["mono", "opticFilterMono"],
         ["green", "opticFilterGreen"],
+        ["thermal", "opticFilterThermal"],
         ["normal", "opticFilterNormal"],
       ]
         .map(
@@ -1100,12 +1497,19 @@ function renderOpticTab() {
     </div>
     <div class="action-row">
       <button class="btn ${state.opticRunning ? "btn-danger" : "btn-emerald"}" id="optic-cam-btn"></button>
-      <button class="btn btn-secondary ${state.opticTorchMode === "on" ? "active" : state.opticTorchMode === "strobe" ? "amber-active" : ""}" id="optic-torch-btn"></button>
+      <button class="btn btn-secondary ${state.opticTorchMode === "low" || state.opticTorchMode === "high" ? "active" : state.opticTorchMode === "strobe" ? "amber-active" : ""}" id="optic-torch-btn"></button>
     </div>
   `;
 
   const ph = $("#optic-placeholder");
   ph.append(iconEl(Eye), Object.assign(document.createElement("p"), { textContent: state.opticError || t("opticSubtitle") }));
+  if (state.opticDenied) {
+    const setBtn = document.createElement("button");
+    setBtn.className = "btn btn-secondary btn-sm";
+    setBtn.textContent = t("openSettings");
+    setBtn.onclick = () => void sensors.openSettings();
+    ph.append(setBtn);
+  }
 
   const camBtn = $("#optic-cam-btn");
   camBtn.append(iconEl(Camera), document.createTextNode(state.opticRunning ? t("opticStop") : t("opticStart")));
@@ -1115,13 +1519,7 @@ function renderOpticTab() {
   };
 
   const torchBtn = $("#optic-torch-btn");
-  const torchLabel =
-    state.opticTorchMode === "on"
-      ? t("opticTorchOn")
-      : state.opticTorchMode === "strobe"
-        ? t("opticTorchStrobe")
-        : t("opticTorchOff");
-  torchBtn.append(iconEl(Flashlight), document.createTextNode(torchLabel));
+  torchBtn.append(iconEl(Flashlight), document.createTextNode(torchLabelForMode(state.opticTorchMode)));
   torchBtn.onclick = () => void cycleTorchMode();
 
   $("#optic-filters").onclick = (e) => {
@@ -1131,93 +1529,174 @@ function renderOpticTab() {
     for (const p of document.querySelectorAll("#optic-filters .pill")) {
       p.classList.toggle("active", p.dataset.opt === state.opticFilter);
     }
-    const vid = $("#optic-video");
-    if (vid) vid.className = `optic-video filter-${state.opticFilter}`;
+    if (isNative) {
+      void sensors.setOpticFilter?.({ filter: state.opticFilter }).catch(() => {});
+    } else {
+      const vid = $("#optic-video");
+      if (vid) vid.className = `optic-video filter-${state.opticFilter}`;
+      const bg = $("#optic-preview-bg");
+      if (bg) bg.className = `optic-preview-backdrop filter-${state.opticFilter}`;
+    }
   };
 
   $("#optic-zoom-bar").onclick = (e) => {
+    e.stopPropagation();
     const zBtn = e.target.closest(".zoom-pill");
     if (!zBtn) return;
     state.opticZoom = Number(zBtn.dataset.zoom) || 1;
     for (const z of document.querySelectorAll("#optic-zoom-bar .zoom-pill")) {
       z.classList.toggle("active", Number(z.dataset.zoom) === state.opticZoom);
     }
-    const vid = $("#optic-video");
-    if (vid) vid.style.transform = `scale(${state.opticZoom})`;
+    if (isNative) {
+      void sensors.setOpticZoom?.({ zoom: state.opticZoom }).catch(() => {});
+    } else {
+      const vid = $("#optic-video");
+      if (vid) vid.style.transform = `scale(${state.opticZoom})`;
+    }
   };
+
+  // Tap viewfinder to focus & expose
+  $("#optic-frame").onclick = (e) => {
+    if (!state.opticRunning || e.target.closest("#optic-zoom-bar")) return;
+    const frame = $("#optic-frame");
+    const r = frame.getBoundingClientRect();
+    const nx = Math.max(0.05, Math.min(0.95, (e.clientX - r.left) / Math.max(1, r.width)));
+    const ny = Math.max(0.05, Math.min(0.95, (e.clientY - r.top) / Math.max(1, r.height)));
+
+    const ring = document.createElement("div");
+    ring.className = "focus-ring";
+    ring.style.left = `${(nx * 100).toFixed(1)}%`;
+    ring.style.top = `${(ny * 100).toFixed(1)}%`;
+    frame.append(ring);
+    setTimeout(() => ring.remove(), 750);
+
+    void sensors.setOpticFocus?.({ x: nx, y: ny }).catch(() => {});
+  };
+
+  renderOpticGlints();
+  if (isNative && state.opticRunning) {
+    requestAnimationFrame(syncNativeOpticLayout);
+  }
+}
+
+function renderOpticGlints() {
+  if (state.tab !== "optic" || !state.opticRunning) return;
+  const layer = $("#optic-glint-layer");
+  const pill = $("#optic-glint-pill");
+  if (!layer || !pill) return;
+
+  const glints = state.opticGlints || [];
+  if (glints.length > 0) {
+    pill.className = "glint-pill alert";
+    pill.textContent = t("opticGlintsFound", { n: glints.length });
+    layer.innerHTML = glints
+      .map(
+        (g) =>
+          `<div class="glint-box" style="left:${(g.x * 100).toFixed(1)}%;top:${(g.y * 100).toFixed(1)}%"><span>${Math.round(g.strength || 80)}%</span></div>`,
+      )
+      .join("");
+  } else {
+    pill.className = "glint-pill";
+    pill.textContent = t("opticGlintsClear");
+    layer.innerHTML = "";
+  }
 }
 
 async function cycleTorchMode() {
-  clearInterval(strobeTimer);
-  strobeTimer = null;
-  const order = ["off", "on", "strobe"];
+  const order = ["off", "low", "high", "strobe"];
   const next = order[(order.indexOf(state.opticTorchMode) + 1) % order.length];
   state.opticTorchMode = next;
 
-  if (next === "off") {
-    await sensors.setTorch({ on: false }).catch(() => {});
-  } else if (next === "on") {
-    const res = await sensors.setTorch({ on: true, level: 0.9 }).catch(() => ({ on: false }));
-    if (!res?.on) state.opticTorchMode = "off";
-  } else {
-    let lit = true;
-    await sensors.setTorch({ on: true, level: 1.0 }).catch(() => {});
-    strobeTimer = setInterval(() => {
-      lit = !lit;
-      void sensors.setTorch({ on: lit, level: 1.0 }).catch(() => {});
-    }, 180);
+  const res = await sensors.setTorch({ mode: next, on: next !== "off", level: next === "low" ? 0.35 : 1.0 }).catch(() => ({ on: false, mode: "off" }));
+  if (next !== "off" && !res?.on) {
+    state.opticTorchMode = "off";
   }
+
   if (state.tab === "optic") {
     const btn = $("#optic-torch-btn");
     if (btn) {
-      btn.className = `btn btn-secondary ${state.opticTorchMode === "on" ? "active" : state.opticTorchMode === "strobe" ? "amber-active" : ""}`;
+      btn.className = `btn btn-secondary ${state.opticTorchMode === "low" || state.opticTorchMode === "high" ? "active" : state.opticTorchMode === "strobe" ? "amber-active" : ""}`;
       btn.innerHTML = "";
-      const lbl =
-        state.opticTorchMode === "on"
-          ? t("opticTorchOn")
-          : state.opticTorchMode === "strobe"
-            ? t("opticTorchStrobe")
-            : t("opticTorchOff");
-      btn.append(iconEl(Flashlight), document.createTextNode(lbl));
+      btn.append(iconEl(Flashlight), document.createTextNode(torchLabelForMode(state.opticTorchMode)));
     }
   }
 }
 
 async function startOpticCamera() {
   state.opticError = "";
+  state.opticDenied = false;
+  state.opticGlints = [];
+
+  if (isNative) {
+    const rect = getOpticVisibleRect() || { x: 16, y: 140, width: 350, height: 365 };
+    try {
+      const res = await sensors.startOpticCamera({
+        ...rect,
+        filter: state.opticFilter,
+        zoom: state.opticZoom,
+      });
+      if (!res?.started) {
+        state.opticRunning = false;
+        state.opticDenied = !!res?.denied;
+        state.opticError = t("opticNoCam");
+        document.documentElement.classList.remove("optic-live");
+        renderOpticTab();
+        return;
+      }
+      state.opticRunning = true;
+      document.documentElement.classList.add("optic-live");
+      syncBanner();
+      renderOpticTab();
+      requestAnimationFrame(syncNativeOpticLayout);
+    } catch {
+      state.opticRunning = false;
+      state.opticError = t("opticNoCam");
+      document.documentElement.classList.remove("optic-live");
+      renderOpticTab();
+    }
+    return;
+  }
+
+  // Desktop browser preview: try real webcam, fall back to optical preview canvas if headless/no webcam
   try {
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error("unavailable");
-    opticStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: "environment" } },
-      audio: false,
-    });
-    state.opticRunning = true;
-    syncBanner();
-    renderOpticTab();
-    const vid = $("#optic-video");
-    if (vid && opticStream) {
-      vid.srcObject = opticStream;
-      await vid.play().catch(() => {});
+    if (navigator.mediaDevices?.getUserMedia) {
+      opticStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" } },
+        audio: false,
+      });
+      state.opticPreviewBackdrop = false;
+    } else {
+      state.opticPreviewBackdrop = true;
     }
   } catch {
-    state.opticRunning = false;
-    state.opticError = t("opticNoCam");
-    renderOpticTab();
+    state.opticPreviewBackdrop = true;
+  }
+
+  await sensors.startOpticCamera?.({ filter: state.opticFilter, zoom: state.opticZoom }).catch(() => {});
+  state.opticRunning = true;
+  syncBanner();
+  renderOpticTab();
+  const vid = $("#optic-video");
+  if (vid && opticStream) {
+    vid.srcObject = opticStream;
+    await vid.play().catch(() => {});
   }
 }
 
 function stopOpticCamera() {
-  clearInterval(strobeTimer);
-  strobeTimer = null;
+  document.documentElement.classList.remove("optic-live");
   if (opticStream) {
     for (const track of opticStream.getTracks()) track.stop();
     opticStream = null;
   }
+  void sensors.stopOpticCamera?.().catch(() => {});
   if (state.opticTorchMode !== "off") {
     state.opticTorchMode = "off";
-    void sensors.setTorch({ on: false }).catch(() => {});
+    void sensors.setTorch({ mode: "off", on: false }).catch(() => {});
   }
   state.opticRunning = false;
+  state.opticPreviewBackdrop = false;
+  state.opticGlints = [];
   syncBanner();
   if (state.tab === "optic") renderOpticTab();
 }
@@ -1252,8 +1731,8 @@ function openRoomAudit() {
   function refreshAudit() {
     const wifiCount = state.wifiDevices.length;
     const rtspCount = state.wifiDevices.filter((d) => d.category === "camera").length;
-    const bleCount = getFilteredBleDevices().filter((d) => !d.stale).length;
-    const delta = Math.abs(state.emfPeak - state.emfBaseline);
+    const bleCount = getFilteredBleDevices(false).filter((d) => !d.stale).length;
+    const anomPeak = state.emfAnomalyPeak;
 
     box.querySelector("#aud-wifi").textContent = String(wifiCount);
     const rtspEl = box.querySelector("#aud-rtsp");
@@ -1262,8 +1741,8 @@ function openRoomAudit() {
 
     box.querySelector("#aud-ble").textContent = String(bleCount);
     const emfEl = box.querySelector("#aud-emf");
-    emfEl.textContent = state.emfPeak > 0 ? `${state.emfPeak.toFixed(1)} µT (Δ${delta.toFixed(0)})` : "—";
-    emfEl.className = delta > 35 ? "alert" : "ok";
+    emfEl.textContent = state.emfTotalSamples.length > 0 ? `Δ ${anomPeak.toFixed(1)} µT` : "—";
+    emfEl.className = anomPeak >= 32 ? "alert" : "ok";
   }
 
   async function runQuickCheck() {
@@ -1299,12 +1778,14 @@ function openRoomAudit() {
     clearInterval(auditTimer);
     box.remove();
     syncBanner();
+    syncNativeOpticLayout();
   };
 
   document.body.append(box);
   refreshAudit();
   box.showModal();
   syncBanner();
+  syncNativeOpticLayout();
   void runQuickCheck();
 }
 
@@ -1366,7 +1847,7 @@ function openSettings() {
       <span>·</span>
       <a href="https://www.apple.com/legal/internet-services/itunes/dev/stdeula/" target="_blank" rel="noopener">${t("termsLink")}</a>
       <span>·</span>
-      <span>v1.0</span>
+      <span>v1.1</span>
     </div>
   `;
 
@@ -1388,7 +1869,7 @@ function openSettings() {
     savedDevices = {};
     saveJSON("pr_saved_devices", savedDevices);
     box.querySelector("#set-status").textContent = t("clearedSaved");
-    updateBleListDom();
+    updateBleListDom(true);
   };
   box.querySelector("#ad-privacy-btn").onclick = async () => {
     box.close();
@@ -1398,11 +1879,13 @@ function openSettings() {
   box.onclose = () => {
     box.remove();
     syncBanner();
+    syncNativeOpticLayout();
   };
 
   document.body.append(box);
   box.showModal();
   syncBanner();
+  syncNativeOpticLayout();
 }
 
 function escapeHtml(s) {
@@ -1420,7 +1903,7 @@ async function bindSensors() {
   await sensors.addListener("bleState", (info) => {
     state.bleState = info?.state || "unknown";
     state.bleScanning = !!info?.scanning;
-    updateBleListDom();
+    updateBleListDom(false);
   });
 
   await sensors.addListener("bleBatch", ({ devices = [] }) => {
@@ -1436,6 +1919,8 @@ async function bindSensors() {
         brand: incoming.brand || prev?.brand || "",
         hint: incoming.hint || prev?.hint || "",
         modelHint: incoming.modelHint || prev?.modelHint || "",
+        companyHex: incoming.companyHex || prev?.companyHex || "",
+        packets: incoming.packets || (prev ? (prev.packets || 0) + 1 : 1),
         services: incoming.services?.length ? incoming.services : prev?.services || [],
         smoothRssi,
         proximity,
@@ -1448,7 +1933,7 @@ async function bindSensors() {
         savedDevices[incoming.id].lastRssi = Math.round(smoothRssi);
       }
     }
-    updateBleListDom();
+    updateBleListDom(false);
   });
 
   await sensors.addListener("wifiStatus", ({ onWifi, localIp, subnet }) => {
@@ -1470,22 +1955,43 @@ async function bindSensors() {
   });
 
   await sensors.addListener("emfSample", (sample) => {
-    state.emfCurrent = sample;
-    if (state.emfSamples.length === 0 && sample.total > 5) {
-      state.emfBaseline = sample.total;
+    const total = Number(sample.total) || 0;
+    const anomaly =
+      typeof sample.anomaly === "number"
+        ? sample.anomaly
+        : Math.abs(total - state.emfBaseline);
+    state.emfCurrent = {
+      x: Number(sample.x) || 0,
+      y: Number(sample.y) || 0,
+      z: Number(sample.z) || 0,
+      total,
+      anomaly,
+      accuracy: sample.accuracy || "high",
+      heading: typeof sample.heading === "number" ? sample.heading : -1,
+    };
+    if (state.emfTotalSamples.length === 0 && total > 5) {
+      state.emfBaseline = total;
     }
-    if (sample.total > state.emfPeak) state.emfPeak = sample.total;
-    state.emfSamples.push(sample.total);
-    if (state.emfSamples.length > 90) state.emfSamples.shift();
+    if (total > state.emfPeak) state.emfPeak = total;
+    if (anomaly > state.emfAnomalyPeak) state.emfAnomalyPeak = anomaly;
 
-    const delta = Math.abs(sample.total - state.emfBaseline);
+    state.emfTotalSamples.push(total);
+    state.emfAnomalySamples.push(anomaly);
+    if (state.emfTotalSamples.length > 90) state.emfTotalSamples.shift();
+    if (state.emfAnomalySamples.length > 90) state.emfAnomalySamples.shift();
+
     const now = Date.now();
-    if (delta > 35 && now - lastEmfTickAt > 420) {
+    if (anomaly >= 32 && now - lastEmfTickAt > 420) {
       lastEmfTickAt = now;
       if (soundEnabled) playSpikeTick();
       if (hapticsEnabled) void sensors.pulseHaptic({ style: "medium" }).catch(() => {});
     }
     updateEmfDom();
+  });
+
+  await sensors.addListener("opticGlints", ({ glints = [] }) => {
+    state.opticGlints = Array.isArray(glints) ? glints : [];
+    renderOpticGlints();
   });
 }
 
@@ -1494,7 +2000,12 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden && state.opticRunning) stopOpticCamera();
   syncBanner();
 });
-window.addEventListener("resize", () => requestAnimationFrame(syncBanner));
+window.addEventListener("resize", () => {
+  requestAnimationFrame(() => {
+    syncBanner();
+    syncNativeOpticLayout();
+  });
+});
 
 mountShell();
 void bindSensors().then(() => {
