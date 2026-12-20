@@ -1,12 +1,8 @@
-// PingRadar AdMob iOS configuration.
-// IMPORTANT: These defaults use Google's official iOS TEST ad units so TestFlight
-// renders real test ads immediately. Before App Store release, create "PingRadar"
-// in AdMob and replace the 3 unit IDs below AND GADApplicationIdentifier in
-// ios/App/App/Info.plist with your production PingRadar IDs.
+// PingRadar production AdMob iOS configuration.
 export const AD_CONFIG = {
-  bannerId: "ca-app-pub-3940256099942544/2934735716",
-  interstitialId: "ca-app-pub-3940256099942544/4411468910",
-  rewardedId: "ca-app-pub-3940256099942544/1712485313",
+  bannerId: "ca-app-pub-4448830215845263/2290745978",
+  interstitialId: "ca-app-pub-4448830215845263/5759731047",
+  rewardedId: "ca-app-pub-4448830215845263/1628914346",
   rewardPassMinutes: 20,
   interstitialCooldownMs: 150_000,
   maxInterstitialsPerDay: 6,
