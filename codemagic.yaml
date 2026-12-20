@@ -34,14 +34,16 @@ workflows:
           set -e
           npm ci
           npm run ios
-      - name: Apply signing profiles
-        script: xcode-project use-profiles
       - name: Set build number
         script: |
           cd ios/App
           agvtool new-version -all "$PROJECT_BUILD_NUMBER"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $PROJECT_BUILD_NUMBER" App/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $PROJECT_BUILD_NUMBER" PingRadarControls/Info.plist
+      - name: Ensure extension provisioning profile
+        script: python3 scripts/ensure-extension-profile.py
+      - name: Apply signing profiles
+        script: xcode-project use-profiles --project ios/App/App.xcodeproj --code-signing-setup-verbose-logging
       - name: Archive
         script: xcode-project build-ipa --project ios/App/App.xcodeproj --scheme App
     artifacts:
