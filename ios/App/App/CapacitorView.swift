@@ -1576,11 +1576,11 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         output.setSampleBufferDelegate(self, queue: cameraQueue)
         if session.canAddOutput(output) {
             session.addOutput(output)
-            if let conn = output.connection(withMediaType: .video) {
+            if let conn = output.connection(with: .video) {
                 if #available(iOS 17.0, *) {
                     if conn.isVideoRotationAngleSupported(90) { conn.videoRotationAngle = 90 }
                 } else if conn.isVideoOrientationSupported {
-                    conn.videoOrientation = .portrait
+                    conn.videoOrientation = AVCaptureVideoOrientation.portrait
                 }
             }
         }
