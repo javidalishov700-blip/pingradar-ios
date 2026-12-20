@@ -559,14 +559,19 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
     private var bleFlushTimer: DispatchSourceTimer?
     private var bleConnectedPollTimer: DispatchSourceTimer?
 
-    // User-triggered safe GATT identification (strictly on-demand, 3.5s timeout)
+    // Safe GATT identification (manual user-triggered + auto-queue for nearby Apple Continuity devices)
     private var gattProbePeripheral: CBPeripheral?
     private var gattProbeCall: CAPPluginCall?
+    private var gattProbeIsManual = false
     private var gattProbeTimeout: DispatchWorkItem?
     private var gattProbeName: String = ""
     private var gattProbeManufacturer: String = ""
     private var gattProbeModel: String = ""
     private var gattPendingReads: Int = 0
+    private var gattPendingServices: Int = 0
+    private var bleAutoProbedIds = Set<String>()
+    private var bleAutoProbeQueue: [String] = []
+    private var bleAutoProbeCount = 0
 
     // Local Network: Bonjour (+ NetService IP resolution) + 3-Wave ICMP + NetBIOS 137 + POSIX TCP + Reverse DNS + HTTP Banner
     private struct LanHostRecord {
@@ -766,6 +771,9 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         bleConnectedPollTimer?.cancel()
         bleConnectedPollTimer = nil
         cancelGattProbe(resolveResult: false)
+        bleAutoProbedIds.removeAll()
+        bleAutoProbeQueue.removeAll()
+        bleAutoProbeCount = 0
         pendingBleUpdates.removeAll()
         blePacketCounts.removeAll()
         bleDeviceCache.removeAll()
@@ -801,6 +809,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
     private func pollConnectedPeripherals(_ mgr: CBCentralManager) {
         let connected = mgr.retrieveConnectedPeripherals(withServices: Self.connectedLookupUUIDs)
         var seen = Set<String>()
+        var seenNames = Set<String>()
         let nowMs = Int(Date().timeIntervalSince1970 * 1000)
         for p in connected {
             let id = p.identifier.uuidString
@@ -808,6 +817,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
             seen.insert(id)
             let clean = sanitizeBleName(p.name)
             guard !clean.isEmpty else { continue }
+            seenNames.insert(clean.lowercased())
             discoveredPeripherals[id] = p
             var cache = bleDeviceCache[id] ?? BleDeviceCache()
             cache.name = clean
@@ -823,7 +833,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                 pendingBleUpdates[id] = [
                     "id": id,
                     "name": cache.name,
-                    "rssi": -46,
+                    "rssi": cache.lastRssi > -65 ? cache.lastRssi : -46,
                     "connectable": true,
                     "connected": true,
                     "brand": cache.brand,
@@ -836,6 +846,33 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                     "seenAt": nowMs
                 ]
             }
+        }
+
+        // Also include active Bluetooth Classic/LE audio routes (AirPods, speakers, headphones)
+        let btTypes: Set<AVAudioSession.Port> = [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE]
+        for out in AVAudioSession.sharedInstance().currentRoute.outputs where btTypes.contains(out.portType) {
+            let clean = sanitizeBleName(out.portName)
+            guard !clean.isEmpty, !seenNames.contains(clean.lowercased()) else { continue }
+            // Avoid duplicating an already-discovered BLE peripheral with the same name
+            let alreadyByName = bleDeviceCache.values.contains { $0.name.lowercased() == clean.lowercased() }
+            guard !alreadyByName else { continue }
+            let id = "audio-route-\(out.uid)"
+            let inferred = inferFromName(clean)
+            pendingBleUpdates[id] = [
+                "id": id,
+                "name": clean,
+                "rssi": -44,
+                "connectable": false,
+                "connected": true,
+                "brand": inferred.brand,
+                "hint": inferred.hint.isEmpty ? "audio" : inferred.hint,
+                "modelHint": "",
+                "modelRank": 4,
+                "companyHex": "",
+                "packets": 1,
+                "services": [],
+                "seenAt": nowMs
+            ]
         }
     }
 
@@ -948,6 +985,13 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
             if best.modelHint.isEmpty && !svcFp.modelHint.isEmpty { best.modelHint = svcFp.modelHint }
         }
 
+        // On iOS, bluetoothd strips 0x004C ManufacturerData from nearby Apple Continuity devices
+        // (iPhone/iPad/Mac/Watch on another Apple Account), leaving only TxPowerLevel (7..15 dBm).
+        let isStrippedAppleContinuity = (mfgData == nil && svcSet.isEmpty && txPower != nil && txPower! >= 6 && txPower! <= 20)
+        if best.rank == 0 && isStrippedAppleContinuity {
+            best = BleFingerprint(brand: "Apple", hint: "device", modelHint: "Apple Device", rank: 1, companyHex: "")
+        }
+
         // Cumulative per-peripheral cache prevents SCAN_RSP / ADV_IND clobbering
         var cache = bleDeviceCache[id] ?? BleDeviceCache()
         if !pktName.isEmpty && (cache.name.isEmpty || pktName.count >= cache.name.count) {
@@ -980,6 +1024,14 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         bleDeviceCache[id] = cache
         blePacketCounts[id, default: 0] += 1
 
+        // Safely auto-identify nearby connectable Apple Continuity or very close empty-ad peripherals
+        // (reads ONLY public unencrypted 180A Device Info + 1800 Device Name; never touches HID/ANCS)
+        let isAppleCandidate = isStrippedAppleContinuity || (cache.brand == "Apple" && cache.rank < 3)
+        let isVeryCloseEmpty = (mfgData == nil && svcSet.isEmpty && rssiVal >= -64)
+        if cache.connectable && cache.name.isEmpty && cache.rank < 3 && ((rssiVal >= -75 && isAppleCandidate) || isVeryCloseEmpty) {
+            enqueueAutoGattProbe(id: id)
+        }
+
         var payload: [String: Any] = [
             "id": id,
             "name": cache.name,
@@ -999,7 +1051,89 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         pendingBleUpdates[id] = payload
     }
 
-    // MARK: - On-Demand User-Triggered Safe GATT Identification
+    // MARK: - Safe GATT Identification (Auto Apple 180A + Manual On-Demand)
+
+    private func decodeAppleHardwareModel(_ raw: String) -> (name: String, hint: String)? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        let table: [String: String] = [
+            "iPhone10,1": "iPhone 8", "iPhone10,4": "iPhone 8",
+            "iPhone10,2": "iPhone 8 Plus", "iPhone10,5": "iPhone 8 Plus",
+            "iPhone10,3": "iPhone X", "iPhone10,6": "iPhone X",
+            "iPhone11,2": "iPhone XS", "iPhone11,4": "iPhone XS Max", "iPhone11,6": "iPhone XS Max", "iPhone11,8": "iPhone XR",
+            "iPhone12,1": "iPhone 11", "iPhone12,3": "iPhone 11 Pro", "iPhone12,5": "iPhone 11 Pro Max", "iPhone12,8": "iPhone SE",
+            "iPhone13,1": "iPhone 12 mini", "iPhone13,2": "iPhone 12", "iPhone13,3": "iPhone 12 Pro", "iPhone13,4": "iPhone 12 Pro Max",
+            "iPhone14,2": "iPhone 13 Pro", "iPhone14,3": "iPhone 13 Pro Max", "iPhone14,4": "iPhone 13 mini", "iPhone14,5": "iPhone 13",
+            "iPhone14,6": "iPhone SE (3rd Gen)", "iPhone14,7": "iPhone 14", "iPhone14,8": "iPhone 14 Plus",
+            "iPhone15,2": "iPhone 14 Pro", "iPhone15,3": "iPhone 14 Pro Max", "iPhone15,4": "iPhone 15", "iPhone15,5": "iPhone 15 Plus",
+            "iPhone16,1": "iPhone 15 Pro", "iPhone16,2": "iPhone 15 Pro Max",
+            "iPhone17,1": "iPhone 16 Pro", "iPhone17,2": "iPhone 16 Pro Max", "iPhone17,3": "iPhone 16", "iPhone17,4": "iPhone 16 Plus", "iPhone17,5": "iPhone 16e",
+            "iPhone18,1": "iPhone 17 Pro", "iPhone18,2": "iPhone 17 Pro Max", "iPhone18,3": "iPhone 17", "iPhone18,4": "iPhone Air"
+        ]
+        if let exact = table[s] { return (exact, "device") }
+        if s.hasPrefix("iPhone") { return ("iPhone", "device") }
+        if s.hasPrefix("iPad") { return ("iPad", "device") }
+        if s.hasPrefix("MacBookPro") { return ("MacBook Pro", "computer") }
+        if s.hasPrefix("MacBookAir") { return ("MacBook Air", "computer") }
+        if s.hasPrefix("Macmini") { return ("Mac mini", "computer") }
+        if s.hasPrefix("iMac") { return ("iMac", "computer") }
+        if s.hasPrefix("Mac") { return ("Mac", "computer") }
+        if s.hasPrefix("Watch") { return ("Apple Watch", "watch") }
+        if s.hasPrefix("AppleTV") { return ("Apple TV", "media") }
+        if s.hasPrefix("AudioAccessory") { return ("HomePod", "audio") }
+        if s.hasPrefix("RealityDevice") { return ("Apple Vision Pro", "device") }
+        return nil
+    }
+
+    private func enqueueAutoGattProbe(id: String) {
+        guard bleAutoProbeCount < 8, !bleAutoProbedIds.contains(id) else { return }
+        bleAutoProbedIds.insert(id)
+        bleAutoProbeQueue.append(id)
+        if gattProbePeripheral == nil {
+            bleQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.drainAutoProbeQueue()
+            }
+        }
+    }
+
+    private func drainAutoProbeQueue() {
+        guard isBleScanning, gattProbePeripheral == nil, bleAutoProbeCount < 8 else { return }
+        guard let mgr = centralManager, mgr.state == .poweredOn else { return }
+        while !bleAutoProbeQueue.isEmpty {
+            let nextId = bleAutoProbeQueue.removeFirst()
+            if let cache = bleDeviceCache[nextId], (!cache.name.isEmpty || cache.rank >= 3) {
+                continue
+            }
+            if let peripheral = discoveredPeripherals[nextId] {
+                bleAutoProbeCount += 1
+                startGattProbe(peripheral: peripheral, manualCall: nil, timeoutSec: 2.4)
+                return
+            }
+        }
+    }
+
+    private func startGattProbe(peripheral: CBPeripheral, manualCall: CAPPluginCall?, timeoutSec: Double) {
+        guard let mgr = centralManager, mgr.state == .poweredOn else {
+            manualCall?.resolve(["found": false])
+            return
+        }
+        gattProbePeripheral = peripheral
+        gattProbeCall = manualCall
+        gattProbeIsManual = (manualCall != nil)
+        gattProbeName = sanitizeBleName(peripheral.name)
+        gattProbeManufacturer = ""
+        gattProbeModel = ""
+        gattPendingReads = 0
+        gattPendingServices = 0
+        peripheral.delegate = self
+
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.finishGattProbe()
+        }
+        gattProbeTimeout = timeout
+        bleQueue.asyncAfter(deadline: .now() + timeoutSec, execute: timeout)
+        mgr.connect(peripheral, options: nil)
+    }
 
     @objc func identifyBleDevice(_ call: CAPPluginCall) {
         guard let id = call.getString("id"), !id.isEmpty else {
@@ -1011,6 +1145,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                 call.resolve(["found": false])
                 return
             }
+            // User-triggered lookup preempts any in-flight probe cleanly
             self.cancelGattProbe(resolveResult: true)
 
             var target = self.discoveredPeripherals[id]
@@ -1021,21 +1156,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                 call.resolve(["found": false])
                 return
             }
-
-            self.gattProbePeripheral = peripheral
-            self.gattProbeCall = call
-            self.gattProbeName = self.sanitizeBleName(peripheral.name)
-            self.gattProbeManufacturer = ""
-            self.gattProbeModel = ""
-            self.gattPendingReads = 0
-            peripheral.delegate = self
-
-            let timeout = DispatchWorkItem { [weak self] in
-                self?.finishGattProbe()
-            }
-            self.gattProbeTimeout = timeout
-            self.bleQueue.asyncAfter(deadline: .now() + 3.5, execute: timeout)
-            mgr.connect(peripheral, options: nil)
+            self.startGattProbe(peripheral: peripheral, manualCall: call, timeoutSec: 3.5)
         }
     }
 
@@ -1051,17 +1172,21 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         }
         gattProbePeripheral = nil
         gattProbeCall = nil
+        gattProbeIsManual = false
         gattPendingReads = 0
+        gattPendingServices = 0
     }
 
     private func finishGattProbe() {
         gattProbeTimeout?.cancel()
         gattProbeTimeout = nil
-        guard let call = gattProbeCall else { return }
+        let call = gattProbeCall
         let peripheral = gattProbePeripheral
         gattProbeCall = nil
         gattProbePeripheral = nil
+        gattProbeIsManual = false
         gattPendingReads = 0
+        gattPendingServices = 0
 
         if let p = peripheral {
             if gattProbeName.isEmpty {
@@ -1072,15 +1197,26 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
 
             let id = p.identifier.uuidString
             var cache = bleDeviceCache[id] ?? BleDeviceCache()
+
+            // Decode Apple internal machine identifiers (e.g. "iPhone16,2" -> "iPhone 15 Pro Max")
+            let decodedApple = decodeAppleHardwareModel(gattProbeModel)
+            let friendlyModel = decodedApple?.name ?? gattProbeModel
+            let cleanMfg: String
+            if gattProbeManufacturer.lowercased().contains("apple") || decodedApple != nil {
+                cleanMfg = "Apple"
+            } else {
+                cleanMfg = gattProbeManufacturer
+            }
+
             let bestName: String
             if !gattProbeName.isEmpty {
                 bestName = gattProbeName
-            } else if !gattProbeManufacturer.isEmpty && !gattProbeModel.isEmpty {
-                bestName = gattProbeModel.lowercased().contains(gattProbeManufacturer.lowercased())
-                    ? gattProbeModel
-                    : "\(gattProbeManufacturer) \(gattProbeModel)"
-            } else if !gattProbeModel.isEmpty {
-                bestName = gattProbeModel
+            } else if !friendlyModel.isEmpty {
+                if !cleanMfg.isEmpty && !friendlyModel.lowercased().contains(cleanMfg.lowercased()) && cleanMfg != "Apple" {
+                    bestName = "\(cleanMfg) \(friendlyModel)"
+                } else {
+                    bestName = friendlyModel
+                }
             } else {
                 bestName = ""
             }
@@ -1091,16 +1227,19 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                 if cache.brand.isEmpty && !inferred.brand.isEmpty { cache.brand = inferred.brand }
                 if (cache.hint.isEmpty || cache.hint == "device") && !inferred.hint.isEmpty { cache.hint = inferred.hint }
             }
-            if !gattProbeManufacturer.isEmpty && cache.brand.isEmpty {
-                cache.brand = gattProbeManufacturer
+            if !cleanMfg.isEmpty {
+                cache.brand = cleanMfg
             }
-            if !gattProbeModel.isEmpty && cache.modelHint.isEmpty {
-                cache.modelHint = gattProbeModel
+            if let appleHint = decodedApple?.hint {
+                cache.hint = appleHint
+            }
+            if !friendlyModel.isEmpty {
+                cache.modelHint = friendlyModel
                 cache.rank = max(cache.rank, 4)
             }
             bleDeviceCache[id] = cache
 
-            let found = !bestName.isEmpty || !gattProbeManufacturer.isEmpty || !gattProbeModel.isEmpty
+            let found = !bestName.isEmpty || !cleanMfg.isEmpty || !friendlyModel.isEmpty
             if found {
                 let nowMs = Int(Date().timeIntervalSince1970 * 1000)
                 notifyListeners("bleBatch", data: [
@@ -1121,14 +1260,38 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                     ]]
                 ])
             }
-            call.resolve([
+            call?.resolve([
                 "found": found,
                 "name": bestName,
-                "manufacturer": gattProbeManufacturer,
-                "model": gattProbeModel
+                "manufacturer": cleanMfg,
+                "model": friendlyModel
             ])
         } else {
-            call.resolve(["found": false])
+            call?.resolve(["found": false])
+        }
+
+        // Advance to next queued nearby Apple peripheral if any
+        if !bleAutoProbeQueue.isEmpty {
+            bleQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.drainAutoProbeQueue()
+            }
+        }
+    }
+
+    public func peripheralDidUpdateName(_ peripheral: CBPeripheral) {
+        let updated = sanitizeBleName(peripheral.name)
+        guard !updated.isEmpty else { return }
+        let id = peripheral.identifier.uuidString
+        if peripheral.identifier == gattProbePeripheral?.identifier {
+            gattProbeName = updated
+        }
+        var cache = bleDeviceCache[id] ?? BleDeviceCache()
+        if cache.name.isEmpty || updated.count >= cache.name.count {
+            cache.name = updated
+            let inferred = inferFromName(updated)
+            if cache.brand.isEmpty && !inferred.brand.isEmpty { cache.brand = inferred.brand }
+            if (cache.hint.isEmpty || cache.hint == "device") && !inferred.hint.isEmpty { cache.hint = inferred.hint }
+            bleDeviceCache[id] = cache
         }
     }
 
@@ -1152,9 +1315,11 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
             let uuid = svc.uuid.uuidString.uppercased()
             if uuid == "180A" {
                 discoveredAny = true
+                gattPendingServices += 1
                 peripheral.discoverCharacteristics([CBUUID(string: "2A29"), CBUUID(string: "2A24")], for: svc)
             } else if uuid == "1800" {
                 discoveredAny = true
+                gattPendingServices += 1
                 peripheral.discoverCharacteristics([CBUUID(string: "2A00")], for: svc)
             }
         }
@@ -1163,17 +1328,17 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
 
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard peripheral.identifier == gattProbePeripheral?.identifier else { return }
+        gattPendingServices = max(0, gattPendingServices - 1)
         let wanted = Set(["2A00", "2A29", "2A24"])
         let chars = (service.characteristics ?? []).filter {
             wanted.contains($0.uuid.uuidString.uppercased()) && $0.properties.contains(.read)
         }
-        if chars.isEmpty {
-            if gattPendingReads <= 0 { finishGattProbe() }
-            return
-        }
         for ch in chars {
             gattPendingReads += 1
             peripheral.readValue(for: ch)
+        }
+        if gattPendingServices == 0 && gattPendingReads == 0 {
+            finishGattProbe()
         }
     }
 
@@ -1191,7 +1356,7 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
                 }
             }
         }
-        if gattPendingReads == 0 {
+        if gattPendingServices == 0 && gattPendingReads == 0 {
             finishGattProbe()
         }
     }

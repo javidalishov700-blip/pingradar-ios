@@ -314,20 +314,17 @@ function categoryLabel(cat) {
   return t(map[cat] || "catDevice");
 }
 
-function shortDeviceCode(id) {
-  const clean = String(id || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-  return clean.slice(-4) || "0000";
-}
-
 function displayBleName(d) {
   if (savedDevices[d.id]?.label) return savedDevices[d.id].label;
   if (d.name) return d.name;
-  if (d.modelHint) return d.modelHint;
+  if (d.modelHint) {
+    if (d.modelHint === "Apple Device") return `Apple ${categoryLabel(inferBleCategory(d))}`;
+    return d.modelHint;
+  }
   const svcs = decodeBleServices(d.services);
   if (svcs.length) return d.brand ? `${d.brand} · ${svcs[0]}` : svcs[0];
   if (d.brand) return `${d.brand} ${categoryLabel(inferBleCategory(d))}`;
-  const base = d.connectable ? t("unknownAccessory") : t("passiveSignal");
-  return `${base} #${shortDeviceCode(d.id)}`;
+  return d.connectable ? t("unknownAccessory") : t("passiveSignal");
 }
 
 function isNamedBleDevice(d) {
