@@ -1833,6 +1833,10 @@ function openSettings() {
       <button class="btn btn-secondary btn-block" id="set-clear-saved">${t("clearSavedBtn")}</button>
     </div>
     <div class="privacy-block">
+      <h3>${t("controlCenterTitle")}</h3>
+      <p>${t("controlCenterText")}</p>
+    </div>
+    <div class="privacy-block">
       <h3>${t("privacyTitle")}</h3>
       <p>${t("privacyText")}</p>
     </div>
@@ -1847,7 +1851,7 @@ function openSettings() {
       <span>·</span>
       <a href="https://www.apple.com/legal/internet-services/itunes/dev/stdeula/" target="_blank" rel="noopener">${t("termsLink")}</a>
       <span>·</span>
-      <span>v1.1</span>
+      <span>v1.2</span>
     </div>
   `;
 
@@ -1894,6 +1898,46 @@ function escapeHtml(s) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function handleDeepRoute(rawRoute) {
+  const route = String(rawRoute || "").trim().toLowerCase();
+  if (!route) return false;
+
+  // Close any open modal before routing
+  for (const dlg of document.querySelectorAll("dialog[open]")) {
+    dlg.close();
+  }
+
+  if (route === "optic") {
+    if (state.tab !== "optic") switchTab("optic");
+    if (!state.opticRunning) {
+      requestAnimationFrame(() => void startOpticCamera());
+    }
+    return true;
+  }
+  if (route === "wifi") {
+    if (state.tab !== "wifi") switchTab("wifi");
+    if (!state.wifiScanning) {
+      ensureProFeature(t("wifiTitle"), () => void startWifiScan());
+    }
+    return true;
+  }
+  if (route === "emf") {
+    if (state.tab !== "emf") switchTab("emf");
+    else if (!state.emfRunning) void startEmfSensor();
+    return true;
+  }
+  if (route === "audit") {
+    ensureProFeature(t("auditTitle"), openRoomAudit);
+    return true;
+  }
+  if (route === "ble") {
+    if (state.tab !== "ble") switchTab("ble");
+    if (!state.bleScanning) void startBleScan();
+    return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------
@@ -1993,6 +2037,10 @@ async function bindSensors() {
     state.opticGlints = Array.isArray(glints) ? glints : [];
     renderOpticGlints();
   });
+
+  await sensors.addListener("deepRoute", ({ route }) => {
+    handleDeepRoute(route);
+  });
 }
 
 // Lifecycle & Bootstrap
@@ -2008,7 +2056,10 @@ window.addEventListener("resize", () => {
 });
 
 mountShell();
-void bindSensors().then(() => {
-  void startBleScan();
+void bindSensors().then(async () => {
+  const pending = await sensors.getPendingRoute?.().catch(() => ({ route: "" }));
+  if (!handleDeepRoute(pending?.route)) {
+    void startBleScan();
+  }
   syncBanner();
 });

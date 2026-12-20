@@ -18,7 +18,36 @@
 		9575E845302683A8004C1ED7 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9575E844302683A6004C1ED7 /* App.swift */; };
 		9575E847302683C1004C1ED7 /* CapacitorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9575E846302683BC004C1ED7 /* CapacitorView.swift */; };
 		9575E849302683D7004C1ED7 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9575E848302683D5004C1ED7 /* SceneDelegate.swift */; };
+		B100B0011FED79650016851F /* PingRadarIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100F0011FED79650016851F /* PingRadarIntents.swift */; };
+		B100B0021FED79650016851F /* PingRadarShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100F0021FED79650016851F /* PingRadarShortcuts.swift */; };
+		B100B0031FED79650016851F /* PingRadarIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100F0011FED79650016851F /* PingRadarIntents.swift */; };
+		B100B0041FED79650016851F /* PingRadarControlsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100F0031FED79650016851F /* PingRadarControlsBundle.swift */; };
+		B100B0051FED79650016851F /* PingRadarControls.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B100F0051FED79650016851F /* PingRadarControls.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		B100X0011FED79650016851F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 504EC2FC1FED79650016851F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B100T0011FED79650016851F;
+			remoteInfo = PingRadarControls;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		B100C0011FED79650016851F /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				B100B0051FED79650016851F /* PingRadarControls.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A04EC30E1FED79650016851F /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -33,6 +62,11 @@
 		9575E844302683A6004C1ED7 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
 		9575E846302683BC004C1ED7 /* CapacitorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CapacitorView.swift; sourceTree = "<group>"; };
 		9575E848302683D5004C1ED7 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
+		B100F0011FED79650016851F /* PingRadarIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PingRadarIntents.swift; sourceTree = "<group>"; };
+		B100F0021FED79650016851F /* PingRadarShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PingRadarShortcuts.swift; sourceTree = "<group>"; };
+		B100F0031FED79650016851F /* PingRadarControlsBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PingRadarControlsBundle.swift; sourceTree = "<group>"; };
+		B100F0041FED79650016851F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B100F0051FED79650016851F /* PingRadarControls.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PingRadarControls.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -44,6 +78,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B100P0021FED79650016851F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -51,6 +92,8 @@
 			isa = PBXGroup;
 			children = (
 				504EC3061FED79650016851F /* App */,
+				B100G0011FED79650016851F /* Shared */,
+				B100G0021FED79650016851F /* PingRadarControls */,
 				504EC3051FED79650016851F /* Products */,
 			);
 			sourceTree = "<group>";
@@ -59,6 +102,7 @@
 			isa = PBXGroup;
 			children = (
 				504EC3041FED79650016851F /* App.app */,
+				B100F0051FED79650016851F /* PingRadarControls.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -68,6 +112,7 @@
 			children = (
 				9575E846302683BC004C1ED7 /* CapacitorView.swift */,
 				9575E844302683A6004C1ED7 /* App.swift */,
+				B100F0021FED79650016851F /* PingRadarShortcuts.swift */,
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
 				504EC3071FED79650016851F /* AppDelegate.swift */,
 				9575E848302683D5004C1ED7 /* SceneDelegate.swift */,
@@ -81,6 +126,23 @@
 			path = App;
 			sourceTree = "<group>";
 		};
+		B100G0011FED79650016851F /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				B100F0011FED79650016851F /* PingRadarIntents.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		B100G0021FED79650016851F /* PingRadarControls */ = {
+			isa = PBXGroup;
+			children = (
+				B100F0031FED79650016851F /* PingRadarControlsBundle.swift */,
+				B100F0041FED79650016851F /* Info.plist */,
+			);
+			path = PingRadarControls;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -91,10 +153,12 @@
 				504EC3001FED79650016851F /* Sources */,
 				504EC3011FED79650016851F /* Frameworks */,
 				504EC3021FED79650016851F /* Resources */,
+				B100C0011FED79650016851F /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				B100D0011FED79650016851F /* PBXTargetDependency */,
 			);
 			name = App;
 			packageProductDependencies = (
@@ -104,18 +168,39 @@
 			productReference = 504EC3041FED79650016851F /* App.app */;
 			productType = "com.apple.product-type.application";
 		};
+		B100T0011FED79650016851F /* PingRadarControls */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B100L0011FED79650016851F /* Build configuration list for PBXNativeTarget "PingRadarControls" */;
+			buildPhases = (
+				B100P0011FED79650016851F /* Sources */,
+				B100P0021FED79650016851F /* Frameworks */,
+				B100P0031FED79650016851F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PingRadarControls;
+			productName = PingRadarControls;
+			productReference = B100F0051FED79650016851F /* PingRadarControls.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
 		504EC2FC1FED79650016851F /* Project object */ = {
 			isa = PBXProject;
 			attributes = {
-				LastSwiftUpdateCheck = 0920;
-				LastUpgradeCheck = 0920;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					504EC3031FED79650016851F = {
 						CreatedOnToolsVersion = 9.2;
 						LastSwiftMigration = 1100;
+						ProvisioningStyle = Automatic;
+					};
+					B100T0011FED79650016851F = {
+						CreatedOnToolsVersion = 16.0;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -137,6 +222,7 @@
 			projectRoot = "";
 			targets = (
 				504EC3031FED79650016851F /* App */,
+				B100T0011FED79650016851F /* PingRadarControls */,
 			);
 		};
 /* End PBXProject section */
@@ -155,6 +241,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B100P0031FED79650016851F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -166,10 +259,29 @@
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
 				9575E847302683C1004C1ED7 /* CapacitorView.swift in Sources */,
 				9575E849302683D7004C1ED7 /* SceneDelegate.swift in Sources */,
+				B100B0011FED79650016851F /* PingRadarIntents.swift in Sources */,
+				B100B0021FED79650016851F /* PingRadarShortcuts.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B100P0011FED79650016851F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B100B0031FED79650016851F /* PingRadarIntents.swift in Sources */,
+				B100B0041FED79650016851F /* PingRadarControlsBundle.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		B100D0011FED79650016851F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B100T0011FED79650016851F /* PingRadarControls */;
+			targetProxy = B100X0011FED79650016851F /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXVariantGroup section */
 		504EC3101FED79650016851F /* LaunchScreen.storyboard */ = {
@@ -334,6 +446,56 @@
 			};
 			name = Release;
 		};
+		B100K0011FED79650016851F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = PingRadarControls/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.pingradar.mobile.controls;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		B100K0021FED79650016851F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = PingRadarControls/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.pingradar.mobile.controls;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -351,6 +513,15 @@
 			buildConfigurations = (
 				504EC3171FED79650016851F /* Debug */,
 				504EC3181FED79650016851F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B100L0011FED79650016851F /* Build configuration list for PBXNativeTarget "PingRadarControls" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B100K0011FED79650016851F /* Debug */,
+				B100K0021FED79650016851F /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

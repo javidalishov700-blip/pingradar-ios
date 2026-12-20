@@ -101,5 +101,53 @@
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>app.pingradar.mobile</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>pingradar</string>
+			</array>
+		</dict>
+	</array>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>app.pingradar.shortcut.audit</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Room Check</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>checkmark.shield.fill</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>app.pingradar.shortcut.optic</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Optical Check</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>camera.viewfinder</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>app.pingradar.shortcut.wifi</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Wi-Fi Scanner</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>wifi</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>app.pingradar.shortcut.emf</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>EMF Detector</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>waveform.path.ecg</string>
+		</dict>
+	</array>
 </dict>
 </plist>

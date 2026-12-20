@@ -40,6 +40,8 @@ workflows:
         script: |
           cd ios/App
           agvtool new-version -all "$PROJECT_BUILD_NUMBER"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $PROJECT_BUILD_NUMBER" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $PROJECT_BUILD_NUMBER" PingRadarControls/Info.plist
       - name: Archive
         script: xcode-project build-ipa --project ios/App/App.xcodeproj --scheme App
     artifacts:

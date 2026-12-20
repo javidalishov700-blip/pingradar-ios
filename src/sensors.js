@@ -251,6 +251,14 @@ function createWebPreviewSensors() {
     async pulseHaptic() {},
     async openSettings() {},
     async requestReview() {},
+    async getPendingRoute() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        return { route: (params.get("route") || "").trim().toLowerCase() };
+      } catch {
+        return { route: "" };
+      }
+    },
   };
 }
 

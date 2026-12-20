@@ -519,8 +519,13 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
         "setTorch",
         "pulseHaptic",
         "openSettings",
-        "requestReview"
+        "requestReview",
+        "getPendingRoute"
     ].map { CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise) }
+
+    // Control Center / App Shortcuts / Quick Actions deep-route bridge
+    private var routeObserver: NSObjectProtocol?
+    private var jsRouteListenerReady = false
 
     // Bluetooth
     private let bleQueue = DispatchQueue(label: "app.pingradar.ble", qos: .userInitiated)
@@ -591,7 +596,35 @@ public final class PingRadarSensorsPlugin: CAPPlugin, CAPBridgedPlugin, CBCentra
     private var mediumHaptic: UIImpactFeedbackGenerator?
     private var heavyHaptic: UIImpactFeedbackGenerator?
 
+    public override func load() {
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: PingRadarLaunchRouter.routeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.jsRouteListenerReady else { return }
+            if let route = PingRadarLaunchRouter.shared.consumePendingRoute(), !route.isEmpty {
+                self.notifyListeners("deepRoute", data: ["route": route])
+            }
+        }
+    }
+
+    @objc func getPendingRoute(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                call.resolve(["route": ""])
+                return
+            }
+            self.jsRouteListenerReady = true
+            let route = PingRadarLaunchRouter.shared.consumePendingRoute() ?? ""
+            call.resolve(["route": route])
+        }
+    }
+
     deinit {
+        if let obs = routeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         stopBleInternal()
         stopWifiInternal()
         motionManager.stopDeviceMotionUpdates()

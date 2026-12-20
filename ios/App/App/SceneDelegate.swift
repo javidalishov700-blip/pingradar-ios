@@ -1,6 +1,14 @@
 import UIKit
 
-// Deliberately empty. SwiftUI owns the window, and a scene delegate that implements
-// scene(_:openURLContexts:) would take URL delivery away from App.swift's .onOpenURL.
-// This exists so per-scene UIKit APIs that SwiftUI does not surface have somewhere to go.
-class SceneDelegate: UIResponder, UIWindowSceneDelegate {}
+// SwiftUI owns the window and URL delivery (.onOpenURL).
+// SceneDelegate handles UIKit-only Home Screen Quick Action callbacks.
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        AppDelegate.handleShortcut(shortcutItem)
+        completionHandler(true)
+    }
+}
